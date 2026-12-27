@@ -29,14 +29,15 @@ use windows::core::{w, HSTRING, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, LocalFree, HANDLE, HLOCAL};
 use windows::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows::Win32::Security::{
-    EqualSid, GetLengthSid, GetTokenInformation, LookupAccountNameW, TokenUser, PSID,
-    SID_NAME_USE, TOKEN_QUERY, TOKEN_USER,
+    EqualSid, GetLengthSid, GetTokenInformation, LookupAccountNameW, TokenUser, PSID, SID_NAME_USE,
+    TOKEN_QUERY, TOKEN_USER,
 };
 use windows::Win32::System::Registry::{
     RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION,
+    WTSDomainName, WTSFreeMemory, WTSQuerySessionInformationW, WTSUserName, WTS_CURRENT_SESSION,
+    WTS_INFO_CLASS,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 
@@ -77,16 +78,44 @@ pub fn session_user_data_dir() -> Option<PathBuf> {
     )
 }
 
-/// SID of the user signed into the current interactive session, via the
-/// session username (WTS) resolved to a SID (LookupAccountName).
+/// Use the domain when available, since a local and a domain account may
+/// have the same short name. Keep the old fallback for local workstations.
 fn session_user_sid() -> Option<Vec<u8>> {
+    let username = session_field(WTSUserName)?;
+    match session_field(WTSDomainName) {
+        Some(domain) => lookup_sid(&format!(r"{domain}\{username}")),
+        None => lookup_sid(&username),
+    }
+}
+
+/// The scheduler principal must follow the interactive account even when
+/// Windows asked for a different administrator's credentials at launch.
+pub(super) fn logon_accounts() -> Option<(String, String)> {
+    Some((
+        sid_to_string(&session_user_sid()?)?,
+        sid_to_string(&process_token_sid()?)?,
+    ))
+}
+
+pub(super) fn account_matches_sid(account: &str, sid: &str) -> bool {
+    if account.starts_with("S-1-") {
+        sid == account
+    } else {
+        lookup_sid(account)
+            .and_then(|bytes| sid_to_string(&bytes))
+            .as_deref()
+            == Some(sid)
+    }
+}
+
+fn session_field(field: WTS_INFO_CLASS) -> Option<String> {
     unsafe {
         let mut buffer = PWSTR::null();
         let mut bytes: u32 = 0;
         WTSQuerySessionInformationW(
             HANDLE::default(), // NULL = current server
             WTS_CURRENT_SESSION,
-            WTSUserName,
+            field,
             &mut buffer,
             &mut bytes,
         )
@@ -103,15 +132,7 @@ fn session_user_sid() -> Option<Vec<u8>> {
         let end = raw.iter().position(|&c| c == 0).unwrap_or(raw.len());
         let username = String::from_utf16_lossy(&raw[..end]).trim().to_string();
         WTSFreeMemory(buffer.0 as *mut _);
-        if username.is_empty() {
-            return None;
-        }
-        // WTS returns a bare username and LookupAccountName resolves
-        // local-first: a domain session user whose name collides with a
-        // local account would resolve to the wrong SID. Fail-safe (the
-        // redirect just doesn't happen, as before the fix); the robust
-        // alternative (WTSQueryUserToken) needs SE_TCB_NAME.
-        lookup_sid(&username)
+        (!username.is_empty()).then_some(username)
     }
 }
 

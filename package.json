@@ -1,14 +1,25 @@
 {
   "name": "zapret2-gui",
   "private": true,
-  "version": "1.6.0",
+  "version": "1.7.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
-    "build": "tsc && vite build",
-    "preview": "vite preview"
+    "support:qr": "node --input-type=module -e \"import { loadSupport } from './scripts/support.mjs'; loadSupport({generate:true})\"",
+    "build": "node scripts/check-ipc.mjs && tsc && vite build",
+    "lint": "oxlint --deny correctness src",
+    "test:autotune": "node scripts/check-autotune.mjs",
+    "test:network": "node scripts/check-network.mjs",
+    "preview": "vite preview",
+    "predemo": "vite build --mode demo --outDir dist-demo",
+    "demo": "vite preview --outDir dist-demo --host 127.0.0.1",
+    "tauri": "tauri"
   },
   "dependencies": {
+    "@fontsource-variable/geologica": "^5.3.1",
+    "@fontsource-variable/martian-mono": "^5.3.1",
+    "@fontsource-variable/unbounded": "^5.3.1",
+    "@tanstack/react-virtual": "3.15.0",
     "@tauri-apps/api": "^2.0.0",
     "@tauri-apps/plugin-dialog": "^2.8.3",
     "@tauri-apps/plugin-notification": "^2.7.0",
@@ -21,14 +32,19 @@
     "react-dom": "^18.3.1"
   },
   "devDependencies": {
+    "@noble/hashes": "1.8.0",
+    "@scure/base": "1.2.6",
+    "@tauri-apps/cli": "2.12.6",
     "@types/node": "^22.7.5",
     "@types/react": "^18.3.11",
     "@types/react-dom": "^18.3.0",
-    "@vitejs/plugin-react": "^4.3.2",
+    "@vitejs/plugin-react": "^6.3.1",
     "autoprefixer": "^10.4.20",
+    "oxlint": "1.33.0",
     "postcss": "^8.4.47",
     "tailwindcss": "^3.4.13",
     "typescript": "^5.6.3",
-    "vite": "^5.4.8"
+    "vite": "^8.4.3",
+    "wasmoon": "1.16.0"
   }
 }

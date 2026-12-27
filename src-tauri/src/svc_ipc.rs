@@ -75,6 +75,9 @@ pub enum ClientMessage {
     Start {
         strategy_id: Option<String>,
         custom_args: Option<Vec<String>>,
+        /// Old clients only issue ordinary, persistent starts.
+        #[serde(default)]
+        temporary: bool,
     },
     /// Stop the bypass engine.
     Stop,
@@ -82,8 +85,9 @@ pub enum ClientMessage {
     GetLogs { limit: usize },
     /// Clear the in-memory log buffer.
     ClearLogs,
-    /// Start receiving [`ServerMessage::Event`] lines on this connection.
-    Subscribe,
+    /// Start or update a subscription. Protocol v2 peers without this flag
+    /// receive the full stream, including the log ring's clear markers.
+    Subscribe { #[serde(default)] state_only: bool },
     /// Graceful shutdown: stop the engine and terminate the svc process.
     /// Used by the updater/installer so the exe can be replaced.
     Shutdown,
@@ -101,6 +105,7 @@ pub enum ClientMessage {
     /// Set the bridge connection mode ("auto", "cfproxy", "direct").
     /// Refused while the bridge is running.
     TgproxySetMode { mode: String },
+    TgproxySetRoutes { routes: crate::engine::tgproxy::TelegramRoutes },
     /// End-to-end test: handshake through the listener to the DC.
     /// Returns the DC round-trip time in `rtt_ms`.
     TgproxyTestConnection,
@@ -136,6 +141,9 @@ pub enum ServerMessage {
         status: Option<SupervisorStatus>,
         #[serde(skip_serializing_if = "Option::is_none")]
         logs: Option<Vec<LogEntry>>,
+        /// Same sequence as the event on the independent subscription stream.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        cleared_through: Option<u64>,
         #[serde(skip_serializing_if = "Option::is_none")]
         tgproxy_status: Option<TgProxyStatus>,
         #[serde(skip_serializing_if = "Option::is_none")]
@@ -147,24 +155,36 @@ pub enum ServerMessage {
     Event(SvcEvent),
 }
 
-/// Broadcast event; 1:1 with `EventSink` methods.
+/// Supervisor events and subscription recovery notifications.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "kebab-case")]
 pub enum SvcEvent {
     LogBatch { batch: Vec<LogEntry> },
+    LogSnapshotRequired,
     StateChanged { state: SupervisorState },
     ProbeUpdate { report: DiagnosticsReport },
-    LogsCleared,
+    LogsCleared { #[serde(default)] through: Option<u64> },
     TgproxyState { state: SupervisorState },
+}
+
+impl SvcEvent {
+    pub fn is_log_event(&self) -> bool {
+        matches!(self, Self::LogBatch { .. } | Self::LogsCleared { .. } | Self::LogSnapshotRequired)
+    }
 }
 
 impl ServerMessage {
     pub fn ok() -> Self {
+        Self::acknowledge(None)
+    }
+
+    pub fn acknowledge(cleared_through: Option<u64>) -> Self {
         Self::Response {
             ok: true,
             error: None,
             status: None,
             logs: None,
+            cleared_through,
             tgproxy_status: None,
             secret: None,
             rtt_ms: None,
@@ -177,6 +197,7 @@ impl ServerMessage {
             error: Some(msg.into()),
             status: None,
             logs: None,
+            cleared_through: None,
             tgproxy_status: None,
             secret: None,
             rtt_ms: None,
@@ -187,6 +208,41 @@ impl ServerMessage {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subscription_keeps_both_directions_of_v2_compatibility() {
+        let old = r#"{"cmd":"subscribe"}"#;
+        assert!(matches!(serde_json::from_str(old), Ok(ClientMessage::Subscribe { state_only: false })));
+        #[derive(Deserialize)]
+        #[serde(tag = "cmd", rename_all = "kebab-case")]
+        enum OldClientMessage { Subscribe }
+        let new = serde_json::to_string(&ClientMessage::Subscribe { state_only: true }).unwrap();
+        assert!(matches!(serde_json::from_str(&new), Ok(OldClientMessage::Subscribe)));
+    }
+
+    #[test]
+    fn log_clear_can_arrive_on_either_stream_including_legacy_peers() {
+        let old = r#"{"type":"event","event":"logs-cleared"}"#;
+        assert!(matches!(serde_json::from_str(old), Ok(ServerMessage::Event(SvcEvent::LogsCleared { through: None }))));
+        let old = r#"{"type":"response","ok":true}"#;
+        assert!(matches!(serde_json::from_str(old), Ok(ServerMessage::Response { cleared_through: None, .. })));
+        let through = Some(1_800_000_000_000_001);
+        let event = ServerMessage::Event(SvcEvent::LogsCleared { through });
+        let reply = ServerMessage::acknowledge(through);
+        assert_eq!(serde_json::to_value(event).unwrap()["through"], serde_json::to_value(reply).unwrap()["cleared_through"]);
+    }
+
+    #[test]
+    fn only_explicit_probe_starts_are_temporary() {
+        let old = r#"{"cmd":"start","strategy_id":"saved","custom_args":null}"#;
+        assert!(matches!(serde_json::from_str::<ClientMessage>(old).unwrap(),
+            ClientMessage::Start { temporary: false, .. }));
+        let line = serde_json::to_string(&ClientMessage::Start {
+            strategy_id: Some("candidate".into()), custom_args: None, temporary: true,
+        }).unwrap();
+        assert!(matches!(serde_json::from_str::<ClientMessage>(&line).unwrap(),
+            ClientMessage::Start { temporary: true, strategy_id: Some(id), .. } if id == "candidate"));
+    }
 
     /// Minimal status object: only the fields without `#[serde(default)]`.
     fn status_json() -> &'static str {

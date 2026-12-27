@@ -1,11 +1,10 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { invoke } from "@tauri-apps/api/core";
+import React, { useCallback, useState } from "react";
 import { DiagnosticsCard } from "../DiagnosticsCard";
 import { NetworkDoctorModal } from "../NetworkDoctorModal";
 import { ClassifierModal, ClassifierTargetRequest } from "../ClassifierModal";
-import { ClassifierSession, DiagnosticsReport, ProbeStatus } from "../../types";
+import { DiagnosticsReport, ProbeStatus } from "../../types";
 import { NavTab } from "../Sidebar";
-import { Wrench, HelpCircle, X } from "lucide-react";
+import { Wrench, HelpCircle } from "lucide-react";
 import { useI18n } from "../../i18n";
 import { isAutoTuneModalOpen, isProbeCycleRunning } from "../../utils/watchdog";
 
@@ -27,7 +26,7 @@ interface DiagnosticsViewProps {
 const CLASSIFIER_TARGETS: { id: string; name: string; key: "youtube" | "discord" | "discord_voice" | "telegram" | "twitter" }[] = [
   { id: "youtube", name: "YouTube", key: "youtube" },
   { id: "discord", name: "Discord", key: "discord" },
-  { id: "discord_voice", name: "Discord Voice", key: "discord_voice" },
+  { id: "discord_voice", name: "Discord CDN", key: "discord_voice" },
   { id: "telegram", name: "Telegram", key: "telegram" },
   { id: "twitter", name: "X (Twitter)", key: "twitter" },
 ];
@@ -49,61 +48,6 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = React.memo(
     const [isClassifierOpen, setIsClassifierOpen] = useState(false);
     const [classifierBusyNote, setClassifierBusyNote] = useState(false);
     const [customDomain, setCustomDomain] = useState("");
-    const [restoredNotice, setRestoredNotice] = useState<string | null>(null);
-
-    // Dead-man restore notice (§4.3/§6): shown once, when the backend
-    // recovered an interrupted classification at app start. The
-    // backend performs that restore right after the startup
-    // svc-attach probe lands, and this view can mount before it
-    // lands — take_classifier_restored then returns null and a
-    // single read would lose the notice for good.
-    // Poll briefly (bounded: 10 tries, 1 s apart) until the record
-    // arrives or the window passes.
-    useEffect(() => {
-      let cancelled = false;
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      (async () => {
-        for (let attempt = 0; attempt < 10 && !cancelled; attempt++) {
-          let session: ClassifierSession | null;
-          try {
-            session = await invoke<ClassifierSession | null>("take_classifier_restored");
-          } catch {
-            return; /* no notice without a record */
-          }
-          if (cancelled) return;
-          if (session) {
-            if (!session.was_engine_running) return;
-            if (!session.strategy_id) {
-              // Custom-args run (§4.3): there is no strategy id to
-              // name — the engine was returned to the saved strategy.
-              if (!cancelled) {
-                setRestoredNotice(t.classifier.restoredNoticeCustom);
-              }
-              return;
-            }
-            let name: string = session.strategy_id;
-            try {
-              const list = await invoke<{ id: string; name: string }[]>("list_strategies");
-              const found = list.find((s) => s.id === session.strategy_id);
-              if (found) name = found.name;
-            } catch {
-              /* the id itself is a fine fallback */
-            }
-            if (!cancelled) {
-              setRestoredNotice(t.classifier.restoredNotice.replace("{strategy}", name));
-            }
-            return;
-          }
-          await new Promise<void>((resolve) => {
-            timer = setTimeout(resolve, 1000);
-          });
-        }
-      })();
-      return () => {
-        cancelled = true;
-        if (timer) clearTimeout(timer);
-      };
-    }, [t]);
 
     const startClassify = useCallback((req: ClassifierTargetRequest) => {
       // §4.2: never start under another probe cycle or the auto-tune
@@ -119,26 +63,12 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = React.memo(
 
     return (
       <div className={variant === "simple" ? "space-y-3 pb-3" : "space-y-6 pb-6"}>
-        {/* Dead-man restore notice */}
-        {restoredNotice && (
-          <div className="flex items-start justify-between gap-3 rounded-panel border border-line bg-card p-4 stagger-item" style={{ "--stagger-i": 0 } as React.CSSProperties}>
-            <p className="text-[11px] leading-relaxed text-ink2">{restoredNotice}</p>
-            <button
-              type="button"
-              onClick={() => setRestoredNotice(null)}
-              className="rounded-control p-1 text-ink4 hover:text-ink hover:bg-raise transition-colors cursor-pointer shrink-0"
-            >
-              <X className="h-3.5 w-3.5" />
-            </button>
-          </div>
-        )}
-
         {/* Doctor: a compact one-line row in the simple view, the full
             banner in the expert view. Both open the same modal. */}
         {variant === "simple" ? (
           <div className="flex items-center justify-between gap-3 rounded-panel border border-warnline bg-warnwash p-3">
             <div className="flex items-center gap-3 min-w-0">
-              <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-panel bg-amber-500/10 border border-amber-500/25 text-amber-400">
+              <div className="flex h-5 w-5 shrink-0 items-center justify-center text-amber-400">
                 <Wrench className="h-4 w-4" />
               </div>
               <div className="min-w-0">
@@ -160,7 +90,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = React.memo(
         ) : (
           <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4 rounded-panel border border-warnline bg-warnwash p-4 stagger-item" style={{ "--stagger-i": 0 } as React.CSSProperties}>
             <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel bg-amber-500/10 border border-amber-500/25 text-amber-400">
+              <div className="flex h-5 w-5 shrink-0 items-center justify-center text-amber-400">
                 <Wrench className="h-4 w-4" />
               </div>
               <div>
@@ -190,7 +120,7 @@ export const DiagnosticsView: React.FC<DiagnosticsViewProps> = React.memo(
         {/* Block classifier: why a site does not open (provider side) */}
         <div className="rounded-panel border border-line bg-card p-4 stagger-item" style={{ "--stagger-i": 1 } as React.CSSProperties}>
           <div className="flex items-center gap-3">
-            <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel bg-accent/10 border border-accent/25 text-accent">
+            <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
               <HelpCircle className="h-4 w-4" />
             </div>
             <div>

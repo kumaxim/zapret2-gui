@@ -13,6 +13,8 @@
 //! implementation the svc installs on its engine: every engine event is
 //! fanned out to all currently subscribed pipe clients.
 
+use crate::engine_api::Engine;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -40,39 +42,89 @@ use crate::svc_ipc::{ClientMessage, ServerMessage, PROTOCOL_VERSION};
 #[cfg(windows)]
 use crate::svc_ipc::SVC_PIPE_NAME;
 use crate::svc_ipc::SvcEvent;
-use crate::engine::DiagnosticsReport;
 
 /// Broadcasts engine events to subscribed pipe clients.
 pub struct PipeSink {
-    tx: broadcast::Sender<SvcEvent>,
+    state: broadcast::Sender<SvcEvent>,
+    logs: broadcast::Sender<SvcEvent>,
 }
 
 impl PipeSink {
-    pub fn new(tx: broadcast::Sender<SvcEvent>) -> Self {
-        Self { tx }
+    pub fn new() -> Self {
+        // At 100 lines per batch, 16 full batches already exceed the
+        // 1,000-line ring. Slow clients resync from that ring on overflow.
+        Self { state: broadcast::channel(32).0, logs: broadcast::channel(16).0 }
+    }
+}
+
+// Keep lifecycle notifications independent of the much busier log queue.
+// Switching views only adds or drops the log receiver for this one client.
+#[derive(Default)]
+struct Subscription {
+    state: Option<broadcast::Receiver<SvcEvent>>,
+    logs: Option<broadcast::Receiver<SvcEvent>>,
+}
+
+impl Subscription {
+    fn update(&mut self, events: &PipeSink, state_only: bool) {
+        self.state.get_or_insert_with(|| events.state.subscribe());
+        if state_only {
+            self.logs = None;
+        } else {
+            self.logs.get_or_insert_with(|| events.logs.subscribe());
+        }
+    }
+
+    async fn next(&mut self) -> Option<SvcEvent> {
+        let Some(state) = &mut self.state else { return std::future::pending().await };
+        loop {
+            tokio::select! {
+                biased;
+                event = state.recv() => match event {
+                    Ok(event) => return Some(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                    Err(_) => return None,
+                },
+                event = async {
+                    match &mut self.logs {
+                        Some(logs) => logs.recv().await,
+                        None => std::future::pending().await,
+                    }
+                } => match event {
+                    Ok(event) => return Some(event),
+                    Err(broadcast::error::RecvError::Lagged(_)) => {
+                        // Catch up from the ring instead of replaying stale clears.
+                        self.logs = self.logs.as_ref().map(broadcast::Receiver::resubscribe);
+                        return Some(SvcEvent::LogSnapshotRequired);
+                    }
+                    Err(_) => return None,
+                },
+            }
+        }
     }
 }
 
 impl EventSink for PipeSink {
+    fn wants_logs(&self) -> bool { self.logs.receiver_count() != 0 }
     fn emit_log_batch(&self, batch: &[LogEntry]) {
-        let _ = self.tx.send(SvcEvent::LogBatch {
+        if !self.wants_logs() { return; }
+        let _ = self.logs.send(SvcEvent::LogBatch {
             batch: batch.to_vec(),
         });
     }
     fn emit_state_changed(&self, state: SupervisorState) {
-        let _ = self.tx.send(SvcEvent::StateChanged { state });
+        let _ = self.state.send(SvcEvent::StateChanged { state });
     }
-    fn emit_probe_update(&self, report: &DiagnosticsReport) {
-        let _ = self.tx.send(SvcEvent::ProbeUpdate {
-            report: report.clone(),
-        });
-    }
-    fn emit_logs_cleared(&self) {
-        let _ = self.tx.send(SvcEvent::LogsCleared);
+    fn emit_logs_cleared(&self, through: u64) {
+        let _ = self.logs.send(SvcEvent::LogsCleared { through: Some(through) });
     }
     fn emit_tgproxy_state(&self, state: SupervisorState) {
-        let _ = self.tx.send(SvcEvent::TgproxyState { state });
+        let _ = self.state.send(SvcEvent::TgproxyState { state });
     }
+}
+
+fn start_allowed(shutting_down: &AtomicBool) -> bool {
+    !shutting_down.load(Ordering::SeqCst)
 }
 
 /// Per-connection handler: JSON-lines request/response, plus an optional
@@ -85,14 +137,15 @@ async fn handle_client<S>(
     stream: S,
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
-    event_tx: broadcast::Sender<SvcEvent>,
+    event_tx: Arc<PipeSink>,
+    shutting_down: Arc<AtomicBool>,
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send,
 {
     let (reader, writer) = tokio::io::split(stream);
     let mut lines = BufReader::new(reader).lines();
     let writer = Arc::new(Mutex::new(writer));
-    let mut event_rx: Option<broadcast::Receiver<SvcEvent>> = None;
+    let mut subscription = Subscription::default();
 
     loop {
         tokio::select! {
@@ -127,7 +180,7 @@ async fn handle_client<S>(
                                 &ServerMessage::Welcome {
                                     version: PROTOCOL_VERSION,
                                     app_version: crate::svc_ipc::APP_VERSION.to_string(),
-                                    status: supervisor.get_status(),
+                                    status: supervisor.status(),
                                 },
                             )
                             .await;
@@ -137,15 +190,28 @@ async fn handle_client<S>(
                         let _ = write_msg(&writer, &ServerMessage::Response {
                             ok: true,
                             error: None,
-                            status: Some(supervisor.get_status()),
+                            status: Some(supervisor.status()),
                             logs: None,
+                            cleared_through: None,
                             tgproxy_status: None,
                             secret: None,
                             rtt_ms: None,
                         }).await;
                     }
-                    ClientMessage::Start { strategy_id, custom_args } => {
-                        let r = supervisor.clone().start(strategy_id, custom_args).await;
+                    ClientMessage::Start { strategy_id, custom_args, temporary } => {
+                        if !start_allowed(&shutting_down) {
+                            let _ = write_msg(&writer, &ServerMessage::err("APP_EXITING".to_string())).await;
+                            continue;
+                        }
+                        let r = if temporary {
+                            let (Some(id), None) = (strategy_id, custom_args) else {
+                                let _ = write_msg(&writer, &ServerMessage::err("Expected a probe preset")).await;
+                                continue;
+                            };
+                            supervisor.clone().start_probe(id).await
+                        } else {
+                            supervisor.clone().start_engine((strategy_id, custom_args)).await
+                        };
                         let reply = match r {
                             Ok(()) => ServerMessage::ok(),
                             Err(e) => ServerMessage::err(e.to_string()),
@@ -153,7 +219,7 @@ async fn handle_client<S>(
                         let _ = write_msg(&writer, &reply).await;
                     }
                     ClientMessage::Stop => {
-                        let r = supervisor.stop().await;
+                        let r = supervisor.stop_engine().await;
                         let reply = match r {
                             Ok(()) => ServerMessage::ok(),
                             Err(e) => ServerMessage::err(e.to_string()),
@@ -161,40 +227,44 @@ async fn handle_client<S>(
                         let _ = write_msg(&writer, &reply).await;
                     }
                     ClientMessage::GetLogs { limit } => {
-                        let mut logs = supervisor.get_all_logs();
-                        if logs.len() > limit {
-                            logs = logs.split_off(logs.len() - limit);
-                        }
+                        let logs = supervisor.recent_logs(limit);
                         let _ = write_msg(&writer, &ServerMessage::Response {
                             ok: true,
                             error: None,
                             status: None,
                             logs: Some(logs),
+                            cleared_through: None,
                             tgproxy_status: None,
                             secret: None,
                             rtt_ms: None,
                         }).await;
                     }
                     ClientMessage::ClearLogs => {
-                        supervisor.clear_logs();
-                        let _ = write_msg(&writer, &ServerMessage::ok()).await;
+                        let reply = match supervisor.clear_logs().await {
+                            Ok(through) => ServerMessage::acknowledge(Some(through)),
+                            Err(e) => ServerMessage::err(e),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
                     }
-                    ClientMessage::Subscribe => {
-                        if event_rx.is_none() {
-                            event_rx = Some(event_tx.subscribe());
-                        }
-                        let _ = write_msg(&writer, &ServerMessage::ok()).await;
+                    ClientMessage::Subscribe { state_only } => {
+                        subscription.update(&event_tx, state_only);
+                        if write_msg(&writer, &ServerMessage::ok()).await.is_err() { break; }
                     }
                     ClientMessage::Shutdown => {
+                        shutting_down.store(true, Ordering::SeqCst);
                         let _ = write_msg(&writer, &ServerMessage::ok()).await;
                         // Graceful: stop the bridge and the engine (Job Object
                         // kills winws2), then terminate. The updater waits for
                         // the pipe to vanish before replacing files.
                         let _ = tgproxy.stop().await;
-                        let _ = supervisor.stop().await;
+                        let _ = supervisor.stop_engine().await;
                         std::process::exit(0);
                     }
                     ClientMessage::TgproxyStart => {
+                        if !start_allowed(&shutting_down) {
+                            let _ = write_msg(&writer, &ServerMessage::err("APP_EXITING".to_string())).await;
+                            continue;
+                        }
                         let r = tgproxy.clone().start().await;
                         let reply = match r {
                             Ok(()) => ServerMessage::ok(),
@@ -216,6 +286,7 @@ async fn handle_client<S>(
                             error: None,
                             status: None,
                             logs: None,
+                            cleared_through: None,
                             tgproxy_status: Some(tgproxy.get_status()),
                             secret: None,
                             rtt_ms: None,
@@ -235,6 +306,7 @@ async fn handle_client<S>(
                                 error: None,
                                 status: None,
                                 logs: None,
+                                cleared_through: None,
                                 tgproxy_status: None,
                                 secret: Some(secret),
                                 rtt_ms: None,
@@ -250,6 +322,13 @@ async fn handle_client<S>(
                         };
                         let _ = write_msg(&writer, &reply).await;
                     }
+                    ClientMessage::TgproxySetRoutes { routes } => {
+                        let reply = match tgproxy.set_routes(routes) {
+                            Ok(()) => ServerMessage::ok(),
+                            Err(e) => ServerMessage::err(e.to_string()),
+                        };
+                        let _ = write_msg(&writer, &reply).await;
+                    }
                     ClientMessage::TgproxyTestConnection => {
                         let reply = match tgproxy.test_connection().await {
                             Ok(rtt) => ServerMessage::Response {
@@ -257,6 +336,7 @@ async fn handle_client<S>(
                                 error: None,
                                 status: None,
                                 logs: None,
+                                cleared_through: None,
                                 tgproxy_status: None,
                                 secret: None,
                                 rtt_ms: Some(rtt.as_millis() as u64),
@@ -274,24 +354,9 @@ async fn handle_client<S>(
                     }
                 }
             }
-            // Forward broadcast events on the subscribed receiver, if any.
-            ev = async {
-                match event_rx.as_mut() {
-                    Some(rx) => Some(rx.recv().await),
-                    None => std::future::pending().await,
-                }
-            } => {
-                match ev {
-                    Some(Ok(ev)) => {
-                        if write_msg(&writer, &ServerMessage::Event(ev)).await.is_err() {
-                            break;
-                        }
-                    }
-                    // Slow client: drop the missed events, keep the subscription alive.
-                    Some(Err(tokio::sync::broadcast::error::RecvError::Lagged(_))) => continue,
-                    // Channel closed or no subscription: done.
-                    _ => break,
-                }
+            ev = subscription.next() => {
+                let Some(ev) = ev else { break };
+                if write_msg(&writer, &ServerMessage::Event(ev)).await.is_err() { break; }
             }
         }
     }
@@ -379,10 +444,11 @@ fn create_secure_pipe() -> std::io::Result<NamedPipeServer> {
 pub async fn run_pipe_server(
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
-    event_tx: broadcast::Sender<SvcEvent>,
+    event_tx: Arc<PipeSink>,
 ) {
     use std::time::Duration;
 
+    let shutting_down = Arc::new(AtomicBool::new(false));
     loop {
         let server = match create_secure_pipe() {
             Ok(s) => s,
@@ -397,8 +463,9 @@ pub async fn run_pipe_server(
                 let sup = supervisor.clone();
                 let tgp = tgproxy.clone();
                 let tx = event_tx.clone();
+                let stopping = shutting_down.clone();
                 tokio::spawn(async move {
-                    handle_client(server, sup, tgp, tx).await;
+                    handle_client(server, sup, tgp, tx, stopping).await;
                 });
             }
             Err(e) => {
@@ -430,11 +497,12 @@ pub async fn run_pipe_server(
 pub async fn run_pipe_server(
     supervisor: Arc<Supervisor>,
     tgproxy: Arc<TgProxyManager>,
-    event_tx: broadcast::Sender<SvcEvent>,
+    event_tx: Arc<PipeSink>,
 ) {
     use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
+    let shutting_down = Arc::new(AtomicBool::new(false));
     let path = crate::svc_ipc::svc_socket_path();
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -502,8 +570,9 @@ pub async fn run_pipe_server(
                 let sup = supervisor.clone();
                 let tgp = tgproxy.clone();
                 let tx = event_tx.clone();
+                let stopping = shutting_down.clone();
                 tokio::spawn(async move {
-                    handle_client(stream, sup, tgp, tx).await;
+                    handle_client(stream, sup, tgp, tx, stopping).await;
                 });
             }
             Err(e) => {
@@ -511,5 +580,44 @@ pub async fn run_pipe_server(
                 tokio::time::sleep(Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn hidden_views_do_not_queue_logs_or_drop_state_while_resuming() {
+        let events = PipeSink::new();
+        let mut view = Subscription::default();
+        view.update(&events, true);
+        assert_eq!(events.logs.receiver_count(), 0);
+        let batch = [LogEntry { timestamp: 5, sequence: Some(1), level: "info".into(), message: "test".into() }];
+        for _ in 0..1000 { events.emit_log_batch(&batch); }
+        assert_eq!(events.logs.len(), 0);
+        events.emit_state_changed(SupervisorState::Running);
+        view.update(&events, false);
+        assert!(matches!(view.next().await, Some(SvcEvent::StateChanged { state: SupervisorState::Running })));
+        events.emit_logs_cleared(1);
+        events.emit_log_batch(&batch);
+        assert!(matches!(view.next().await, Some(SvcEvent::LogsCleared { through: Some(1) })));
+        assert!(matches!(view.next().await, Some(SvcEvent::LogBatch { .. })));
+        for i in 0..300 { events.emit_logs_cleared(i); }
+        events.emit_tgproxy_state(SupervisorState::Stopped);
+        assert!(matches!(view.next().await, Some(SvcEvent::TgproxyState { state: SupervisorState::Stopped })));
+        assert!(matches!(view.next().await, Some(SvcEvent::LogSnapshotRequired)));
+        events.emit_logs_cleared(301);
+        assert!(matches!(view.next().await, Some(SvcEvent::LogsCleared { through: Some(301) })));
+        view.update(&events, true);
+        assert_eq!(events.logs.receiver_count(), 0);
+    }
+
+    #[test]
+    fn start_is_rejected_after_shutdown_begins() {
+        let shutting_down = AtomicBool::new(false);
+        assert!(start_allowed(&shutting_down));
+        shutting_down.store(true, Ordering::SeqCst);
+        assert!(!start_allowed(&shutting_down));
     }
 }

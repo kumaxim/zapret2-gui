@@ -7,6 +7,7 @@ on:
     branches:
       - main
       - dev
+      - feat/macos-port
   workflow_dispatch:
     inputs:
       linux_smoke:
@@ -46,7 +47,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Rust toolchain
@@ -60,10 +61,23 @@ jobs:
       - name: Build frontend
         run: npm run build
 
+      - name: Check Lua syntax and run Windows tests
+        run: |
+          npm run test:autotune
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          npm run test:network
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          node scripts/check-lua.mjs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --locked --manifest-path src-tauri/Cargo.toml
+
       - name: Setup runtime binaries
         shell: pwsh
         run: |
           powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
+
+      - name: Check Rust sources
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-pc-windows-msvc
 
       - name: Build Tauri supervisor release binary
         run: |
@@ -73,12 +87,36 @@ jobs:
           cargo build --release --bin zapret2-svc
           cargo build --release
 
+      - name: Verify Windows execution levels before packaging
+        shell: pwsh
+        run: |
+          $mt = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\bin\*\x64\mt.exe" |
+            Sort-Object FullName -Descending | Select-Object -First 1
+          if (!$mt) { throw 'Windows SDK manifest tool not found' }
+          foreach ($bin in 'zapret2-logon','zapret2-supervisor','zapret2-svc') {
+            $exe = (Resolve-Path "src-tauri/target/release/$bin.exe").Path
+            $manifest = Join-Path $env:RUNNER_TEMP "$bin.manifest"
+            & $mt.FullName -nologo "-inputresource:$exe;#1" "-out:$manifest"
+            if ($LASTEXITCODE -ne 0) { throw "Cannot read manifest for $bin" }
+            $doc = [xml](Get-Content -Raw -LiteralPath $manifest)
+            $level = $doc.SelectSingleNode("//*[local-name()='requestedExecutionLevel']").level
+            $expected = if ($bin -eq 'zapret2-logon') { 'asInvoker' } else { 'requireAdministrator' }
+            if ($level -ne $expected) { throw "$bin requires $expected, found $level" }
+          }
+
       - name: Compute package version
         shell: pwsh
         run: |
           # Branch names may contain '/' (e.g. feature/linux-port), which is
           # not valid inside a file or artifact name; tag names are unaffected.
-          $ver = "${{ github.ref_name }}" -replace '[\\/]', '-'
+          $ver = $env:GITHUB_REF_NAME -replace '[\\/]', '-'
+          $version = (Get-Content package.json -Raw | ConvertFrom-Json).version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $ver -cne "v$version") {
+            throw "Tag $ver does not match app version v$version"
+          }
+          if ($env:GITHUB_REF_NAME -eq 'dev' -and $version.Contains('-')) {
+            $ver = "v$version"
+          }
           if (-not $ver) { $ver = "latest" }
           "PKG_VER=$ver" | Out-File -FilePath $env:GITHUB_ENV -Append
 
@@ -90,10 +128,13 @@ jobs:
           
           Copy-Item src-tauri/target/release/zapret2-supervisor.exe "$pkgDir/zapret2.exe" -Force
           Copy-Item src-tauri/target/release/zapret2-svc.exe "$pkgDir/zapret2-svc.exe" -Force
+          Copy-Item src-tauri/target/release/zapret2-logon.exe "$pkgDir/zapret2-logon.exe" -Force
           Copy-Item -Path ./bin -Destination "$pkgDir/bin" -Recurse -Force
           Copy-Item -Path ./lists -Destination "$pkgDir/lists" -Recurse -Force
           if (Test-Path "strategies") { Copy-Item -Path ./strategies -Destination "$pkgDir/strategies" -Recurse -Force }
-          if (Test-Path "configs") { Copy-Item -Path ./configs -Destination "$pkgDir/configs" -Recurse -Force }
+          # Start with local settings even before the first custom profile is saved.
+          New-Item -ItemType Directory -Path "$pkgDir/configs" -Force | Out-Null
+          New-Item -ItemType File -Path "$pkgDir/configs/README.txt" -Value 'Local settings and custom profiles are saved here.' | Out-Null
           if (Test-Path "docs") { Copy-Item -Path ./docs -Destination "$pkgDir/docs" -Recurse -Force; Get-ChildItem "$pkgDir/docs" -Filter "BUGS_TO_FIX*" | Remove-Item -Force; Get-ChildItem "$pkgDir/docs" -Filter "BUG_HUNTER*" | Remove-Item -Force; Remove-Item "$pkgDir/docs/UI_REDESIGN_GUIDE.md" -Force -ErrorAction SilentlyContinue }
           
           # Root helper binaries
@@ -104,20 +145,43 @@ jobs:
           
           Copy-Item -Path ./README.md -Destination "$pkgDir/" -Force
           Copy-Item -Path ./README_EN.md -Destination "$pkgDir/" -Force
+          Copy-Item -Path ./SUPPORT.md -Destination "$pkgDir/" -Force
+          New-Item -ItemType Directory -Path "$pkgDir/assets" -Force | Out-Null
+          Copy-Item -Path ./assets/screenshot.png, ./assets/screenshot-en.png, ./assets/themes.png, ./assets/themes-en.png, ./assets/support-*.svg -Destination "$pkgDir/assets/" -Force
           Copy-Item -Path ./CONFIG_GUIDE.md -Destination "$pkgDir/" -Force
           Copy-Item -Path ./LICENSE -Destination "$pkgDir/" -Force
 
           # Create launch bat
           "@echo off`r`ncd /d `"%~dp0`"`r`nstart `"`" `"zapret2.exe`"" | Set-Content -Path "$pkgDir/Запустить zapret2.bat" -Encoding ASCII
 
-          $ver = "${{ env.PKG_VER }}"
-          Compress-Archive -Path "$pkgDir/*" -DestinationPath "./zapret2-${ver}-windows-x64.zip" -CompressionLevel Optimal
+          # Actions archives the directory itself. Only Releases need a separate ZIP.
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            Compress-Archive -Path "$pkgDir/*" -DestinationPath "./zapret2-${env:PKG_VER}-windows-x64.zip" -CompressionLevel Optimal
+          }
+
+      - name: Build Windows installer
+        shell: pwsh
+        run: ./scripts/build_installer.ps1 -PackageDir ./release-pkg -OutputDir ./installer-output
+
+      - name: Test installer lifecycle without starting the engine
+        shell: pwsh
+        run: |
+          $setup = Get-ChildItem ./installer-output -Filter '*-setup.exe' | Select-Object -ExpandProperty FullName
+          ./scripts/test_installer.ps1 -SetupPath $setup
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: zapret2-${{ env.PKG_VER }}-windows-x64-setup
+          path: ./installer-output/
+          if-no-files-found: error
 
       - name: Upload Artifact
         uses: actions/upload-artifact@v4
         with:
           name: zapret2-${{ env.PKG_VER }}-windows-x64
-          path: ./zapret2-*-windows-x64.zip
+          path: ./release-pkg/
+          if-no-files-found: error
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/')
@@ -126,8 +190,10 @@ jobs:
           name: zapret2 ${{ github.ref_name }}
           files: |
             ./zapret2-*-windows-x64.zip
+            ./installer-output/*.exe
+            ./installer-output/*.sha256
           draft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -143,7 +209,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Rust toolchain
@@ -158,10 +224,16 @@ jobs:
         run: npm ci
 
       - name: Build frontend
-        run: npm run build
+        run: |
+          npm run test:autotune
+          npm run test:network
+          npm run build
 
       - name: Setup runtime binaries
         run: ./scripts/setup_binaries.sh
+
+      - name: Check Rust sources
+        run: cargo check --locked --manifest-path src-tauri/Cargo.toml --target x86_64-unknown-linux-gnu
 
       - name: Run tests
         run: cargo test --manifest-path src-tauri/Cargo.toml
@@ -182,7 +254,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 20
+          node-version: 22
           cache: 'npm'
 
       - name: Install Rust toolchain

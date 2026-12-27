@@ -31,9 +31,9 @@ use std::collections::HashSet;
 use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -42,7 +42,7 @@ use tauri::{AppHandle, Emitter};
 
 use crate::engine::managed::ManagedSidecar;
 use crate::engine::supervisor::SupervisorState;
-use crate::platform::settings::{load_settings, save_settings};
+use crate::platform::settings::{settings_snapshot, update_settings};
 
 /// GitHub API endpoint for the latest zapret2-gui release.
 const GITHUB_API_LATEST: &str = "https://api.github.com/repos/mqclass/zapret2-gui/releases/latest";
@@ -137,9 +137,24 @@ struct CheckedRelease {
 
 static LAST_CHECKED: RwLock<Option<CheckedRelease>> = RwLock::new(None);
 
-/// Cooperative cancellation flag for `download_update`, set by the
-/// `cancel_update_download` IPC command.
-static CANCEL_DOWNLOAD: AtomicBool = AtomicBool::new(false);
+// A new subscriber sees only future cancellations. Even a blocked read wakes
+// immediately, and a second click cannot clear the first download's cancel.
+static DOWNLOAD: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+static CANCEL_DOWNLOAD: LazyLock<tokio::sync::watch::Sender<()>> =
+    LazyLock::new(|| tokio::sync::watch::channel(()).0);
+const CANCELLED: &str = "DOWNLOAD_CANCELLED: download cancelled by user";
+
+// Remove only the work directory allocated for this attempt. File handles are
+// dropped before the guard, including on network, write and extraction errors.
+struct PendingDownload(PathBuf);
+
+impl Drop for PendingDownload {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
 
 /// Counter mixed into the work-dir name so two downloads in the same
 /// nanosecond still get distinct directories.
@@ -152,25 +167,28 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
-/// Parses `1.0.10` / `v1.0.10` style tags into a comparable tuple.
-/// Returns `None` for non-semver tags (caller treats those as "no update").
-fn parse_semver(tag: &str) -> Option<(u64, u64, u64)> {
-    let t = tag.trim().trim_start_matches(|c| c == 'v' || c == 'V');
-    let mut parts = t.split('.');
-    let major = parts.next()?.trim().parse::<u64>().ok()?;
-    let minor = parts.next().unwrap_or("0").trim().parse::<u64>().ok()?;
-    // The patch component may carry a pre-release/build suffix ("10-rc1").
-    let patch_raw = parts.next().unwrap_or("0").trim();
-    let digits_end = patch_raw
-        .find(|c: char| !c.is_ascii_digit())
-        .unwrap_or(patch_raw.len());
-    let patch = patch_raw[..digits_end].parse::<u64>().ok()?;
-    Some((major, minor, patch))
+/// Accept GitHub's `v` prefix and legacy short tags such as `v2.1`.
+fn parse_semver(tag: &str) -> Option<semver::Version> {
+    let tag = tag.trim();
+    let raw = tag.strip_prefix(['v', 'V']).unwrap_or(tag);
+    if raw.matches('.').count() == 1 && raw.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return semver::Version::parse(&format!("{raw}.0")).ok();
+    }
+    semver::Version::parse(raw).ok()
+}
+
+/// Apply the same stable-channel rule at check, download and install time.
+fn newer_stable_release(current: &str, tag: &str) -> bool {
+    match (parse_semver(current), parse_semver(tag)) {
+        (Some(cur), Some(next)) => next.pre.is_empty() && next.cmp_precedence(&cur).is_gt(),
+        _ => false,
+    }
 }
 
 fn build_client() -> Result<reqwest::Client, String> {
     reqwest::Client::builder()
-        .timeout(Duration::from_secs(20))
+        .connect_timeout(Duration::from_secs(20))
+        .read_timeout(Duration::from_secs(30))
         .user_agent(USER_AGENT)
         .build()
         .map_err(|e| format!("NETWORK: failed to build HTTP client: {e}"))
@@ -179,6 +197,7 @@ fn build_client() -> Result<reqwest::Client, String> {
 async fn fetch_latest_release(client: &reqwest::Client) -> Result<GhRelease, String> {
     let resp = client
         .get(GITHUB_API_LATEST)
+        .timeout(Duration::from_secs(20))
         .header("Accept", GITHUB_ACCEPT)
         .send()
         .await
@@ -264,7 +283,7 @@ fn update_work_dir() -> Result<PathBuf, String> {
         WORKDIR_COUNTER.fetch_add(1, Ordering::Relaxed)
     );
     let dir = std::env::temp_dir().join(format!("zapret2-update-{uniq}"));
-    fs::create_dir_all(&dir)
+    fs::create_dir(&dir)
         .map_err(|e| format!("Cannot create update work dir {}: {e}", dir.display()))?;
     restrict_dir_to_admins(&dir);
     Ok(dir)
@@ -317,12 +336,7 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
     let latest = release.tag_name.trim().to_string();
     // `/releases/latest` never returns prereleases, but gate explicitly:
     // a prerelease must never be auto-offered even if the API ever changes.
-    let update_available = !release.prerelease
-        && match (parse_semver(&current), parse_semver(&latest)) {
-            (Some(cur), Some(lat)) => lat > cur,
-            // Non-semver tag (e.g. "nightly"): never auto-offer, never error.
-            _ => false,
-        };
+    let update_available = !release.prerelease && newer_stable_release(&current, &latest);
 
     let (asset_name, asset_size) = find_asset(&release, &latest)
         .map(|a| (a.name.clone(), a.size))
@@ -330,9 +344,7 @@ pub async fn check_for_updates() -> Result<UpdateInfo, String> {
 
     *LAST_CHECKED.write() = Some(CheckedRelease { tag: latest.clone() });
 
-    let mut settings = load_settings();
-    settings.last_update_check = Some(unix_now());
-    let _ = save_settings(settings);
+    let _ = update_settings(|s| s.last_update_check = Some(unix_now()));
 
     Ok(UpdateInfo {
         current_version: current,
@@ -402,7 +414,7 @@ fn sha256_file(path: &Path) -> Result<String, String> {
     let mut file = fs::File::open(path)
         .map_err(|e| format!("Cannot open {} for verification: {e}", path.display()))?;
     let mut hasher = Sha256::new();
-    let mut buf = [0u8; 1024 * 1024];
+    let mut buf = [0u8; 64 * 1024];
     loop {
         let n = file
             .read(&mut buf)
@@ -417,7 +429,18 @@ fn sha256_file(path: &Path) -> Result<String, String> {
 
 /// Requests cancellation of an in-flight `download_update`.
 pub fn cancel_download_update() {
-    CANCEL_DOWNLOAD.store(true, Ordering::SeqCst);
+    CANCEL_DOWNLOAD.send_replace(());
+}
+
+async fn cancellable<T>(
+    cancel: &mut tokio::sync::watch::Receiver<()>,
+    operation: impl std::future::Future<Output = Result<T, String>>,
+) -> Result<T, String> {
+    tokio::select! {
+        biased;
+        _ = cancel.changed() => Err(CANCELLED.into()),
+        result = operation => result,
+    }
 }
 
 /// Downloads the release asset with streaming SHA256 verification.
@@ -437,12 +460,16 @@ pub fn cancel_download_update() {
 /// Returns the staging directory (informational — `install_update` re-verifies
 /// the zip and re-extracts into a fresh directory rather than trusting it).
 pub async fn download_update(app: AppHandle) -> Result<PathBuf, String> {
-    CANCEL_DOWNLOAD.store(false, Ordering::SeqCst);
+    let _download = DOWNLOAD.try_lock().map_err(|_| "DOWNLOAD_IN_PROGRESS")?;
+    let mut cancel = CANCEL_DOWNLOAD.subscribe();
+    if let Some(previous) = STAGED_UPDATE.write().take() {
+        discard_staged(&previous);
+    }
     cleanup_stale_work_dirs();
 
     let client = build_client()?;
 
-    let release = fetch_latest_release(&client).await?;
+    let release = cancellable(&mut cancel, fetch_latest_release(&client)).await?;
     let tag = release.tag_name.trim().to_string();
 
     match LAST_CHECKED.read().clone() {
@@ -461,6 +488,9 @@ pub async fn download_update(app: AppHandle) -> Result<PathBuf, String> {
         }
     }
 
+    if release.prerelease || !newer_stable_release(env!("CARGO_PKG_VERSION"), &tag) {
+        return Err(format!("RELEASE_CHANGED: {tag} is not a newer stable release"));
+    }
     let asset = find_asset(&release, &tag)
         .ok_or_else(|| format!("Release {tag} has no Windows x64 zip asset"))?;
     let expected_hex = asset
@@ -475,52 +505,60 @@ pub async fn download_update(app: AppHandle) -> Result<PathBuf, String> {
         })?
         .to_lowercase();
 
-    let work_dir = update_work_dir()?;
+    let mut pending = PendingDownload(update_work_dir()?);
+    let work_dir = &pending.0;
     let tmp_path = work_dir.join(format!("{}.part", asset.name));
     let final_path = work_dir.join(&asset.name);
 
-    let mut resp = client
-        .get(&asset.browser_download_url)
-        .send()
-        .await
-        .map_err(|e| format!("NETWORK: download failed: {e}"))?;
+    let mut resp = cancellable(&mut cancel, async {
+        client
+            .get(&asset.browser_download_url)
+            .send()
+            .await
+            .map_err(|e| format!("NETWORK: download failed: {}", e.without_url()))
+    })
+    .await?;
     if !resp.status().is_success() {
-        let _ = fs::remove_dir_all(&work_dir);
         return Err(format!(
             "NETWORK: asset download returned HTTP {}",
             resp.status()
         ));
     }
-    let total = resp.content_length().unwrap_or(0);
+    let total = asset.size;
+    if total == 0 || resp.content_length().is_some_and(|len| len != total) {
+        return Err("NETWORK: unexpected archive size".into());
+    }
 
     let mut file = fs::File::create(&tmp_path)
         .map_err(|e| format!("Cannot write {}: {e}", tmp_path.display()))?;
     let mut hasher = Sha256::new();
     let mut downloaded: u64 = 0;
+    let mut last_event = None::<Instant>;
 
     // Chunked streaming (see engine/speedtest.rs): the whole archive is never
     // buffered in RAM, and the hash is incremental. File writes are small and
     // network-bound; the heavy extraction below runs in spawn_blocking.
-    while let Some(chunk) = resp
-        .chunk()
-        .await
-        .map_err(|e| format!("NETWORK: download interrupted: {e}"))?
+    while let Some(chunk) = cancellable(&mut cancel, async {
+        resp.chunk()
+            .await
+            .map_err(|e| format!("NETWORK: download interrupted: {}", e.without_url()))
+    })
+    .await?
     {
-        if CANCEL_DOWNLOAD.load(Ordering::SeqCst) {
-            drop(file);
-            let _ = fs::remove_dir_all(&work_dir);
-            *STAGED_UPDATE.write() = None;
-            return Err("DOWNLOAD_CANCELLED: download cancelled by user".to_string());
+        if chunk.len() as u64 > total - downloaded {
+            return Err("NETWORK: archive larger than the release metadata".into());
         }
         hasher.update(&chunk);
         file.write_all(&chunk)
             .map_err(|e| format!("Cannot write {}: {e}", tmp_path.display()))?;
         downloaded += chunk.len() as u64;
-        let percent = if total > 0 {
-            ((downloaded * 100 / total).min(100)) as u8
-        } else {
-            0
-        };
+        // A fast connection can deliver thousands of chunks per second.
+        // Always send the first and last chunk, cap intermediate UI updates.
+        if downloaded < total && last_event.is_some_and(|t| t.elapsed() < Duration::from_millis(100)) {
+            continue;
+        }
+        last_event = Some(Instant::now());
+        let percent = (downloaded.saturating_mul(100) / total) as u8;
         let _ = app.emit(
             "update-download-progress",
             UpdateProgress {
@@ -531,10 +569,12 @@ pub async fn download_update(app: AppHandle) -> Result<PathBuf, String> {
         );
     }
     drop(file);
+    if downloaded != total {
+        return Err("NETWORK: download interrupted before the end of the archive".into());
+    }
 
     let actual_hex = hex::encode(hasher.finalize());
     if actual_hex != expected_hex {
-        let _ = fs::remove_dir_all(&work_dir);
         return Err(format!(
             "SHA256 mismatch for {}: expected {expected_hex}, got {actual_hex}. \
              The temporary files were deleted; the update was NOT installed.",
@@ -551,13 +591,18 @@ pub async fn download_update(app: AppHandle) -> Result<PathBuf, String> {
     // Extraction is CPU/disk-heavy (tens of MB) — keep it off the async worker.
     let ez_path = final_path.clone();
     let ez_dest = staging.clone();
-    tokio::task::spawn_blocking(move || extract_zip(&ez_path, &ez_dest))
+    // Do not remove the work directory until the blocking worker releases it.
+    let extracted = tokio::task::spawn_blocking(move || extract_zip(&ez_path, &ez_dest))
         .await
-        .map_err(|e| format!("Extraction task failed: {e}"))??;
+        .map_err(|e| format!("Extraction task failed: {e}"))?;
+    if cancel.has_changed().unwrap_or(true) {
+        return Err(CANCELLED.into());
+    }
+    extracted?;
 
     *STAGED_UPDATE.write() = Some(StagedRecord {
         zip_path: final_path,
-        work_dir,
+        work_dir: std::mem::take(&mut pending.0),
         expected_sha256: expected_hex,
         tag,
     });
@@ -599,7 +644,7 @@ fn is_user_list_file(name: &str) -> bool {
 /// personal domain additions.
 fn restore_user_data(backup: &Path, install: &Path) -> Result<(), String> {
     // 1. Known user-owned config files.
-    for rel in ["configs/app_settings.json", "configs/custom_profiles.json"] {
+    for rel in ["configs/app_settings.json", "configs/custom_profiles.json", "configs/network_profiles.json", "installed.txt"] {
         let src = backup.join(rel);
         if src.is_file() {
             let dst = install.join(rel);
@@ -609,6 +654,17 @@ fn restore_user_data(backup: &Path, install: &Path) -> Result<(), String> {
             }
             fs::copy(&src, &dst)
                 .map_err(|e| format!("Cannot restore {}: {e}", src.display()))?;
+        }
+    }
+
+    // Inno's uninstall log must travel with its executable. A previous
+    // installation can use another index; do not assume unins000.
+    for entry in fs::read_dir(backup).map_err(|e| format!("Cannot read backup: {e}"))? {
+        let entry = entry.map_err(|e| format!("Cannot read backup: {e}"))?;
+        if entry.file_type().map_err(|e| e.to_string())?.is_file()
+            && is_uninstaller_file(&entry.file_name().to_string_lossy()) {
+            fs::copy(entry.path(), install.join(entry.file_name()))
+                .map_err(|e| format!("Cannot restore uninstaller: {e}"))?;
         }
     }
 
@@ -650,6 +706,13 @@ fn restore_user_data(backup: &Path, install: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn is_uninstaller_file(name: &str) -> bool {
+    let name = name.to_ascii_lowercase();
+    let Some((stem, ext)) = name.rsplit_once('.') else { return false; };
+    let Some(index) = stem.strip_prefix("unins") else { return false; };
+    index.len() == 3 && index.bytes().all(|b| b.is_ascii_digit()) && matches!(ext, "exe" | "dat" | "msg")
 }
 
 /// The single backup slot next to the installation directory:
@@ -860,15 +923,12 @@ pub fn install_update(
     // Defense in depth: never install a version that is not newer than the
     // running one, no matter what the frontend claims.
     let current = env!("CARGO_PKG_VERSION");
-    match (parse_semver(current), parse_semver(&staged.tag)) {
-        (Some(cur), Some(lat)) if lat > cur => {}
-        _ => {
-            discard_staged(&staged);
-            return Err(format!(
-                "STAGED_VERSION_INVALID: staged version {} is not newer than the running {}",
-                staged.tag, current
-            ));
-        }
+    if !newer_stable_release(current, &staged.tag) {
+        discard_staged(&staged);
+        return Err(format!(
+            "STAGED_VERSION_INVALID: staged version {} is not a newer stable release than {}",
+            staged.tag, current
+        ));
     }
 
     // Re-hash the zip: the %TEMP% tree is untrusted between download and
@@ -1120,7 +1180,7 @@ pub fn run_update_helper(plan_path: &Path) -> i32 {
 
 /// Returns the auto-check toggle and the last successful check timestamp.
 pub fn get_update_prefs() -> UpdatePrefs {
-    let s = load_settings();
+    let s = settings_snapshot();
     UpdatePrefs {
         auto_check_enabled: s.auto_update_enabled,
         last_check_epoch: s.last_update_check.unwrap_or(0),
@@ -1129,9 +1189,7 @@ pub fn get_update_prefs() -> UpdatePrefs {
 
 /// Enables or disables the scheduled update check.
 pub fn set_auto_update_enabled(enable: bool) -> Result<bool, String> {
-    let mut s = load_settings();
-    s.auto_update_enabled = enable;
-    save_settings(s).map_err(|e| e.to_string())?;
+    update_settings(|s| s.auto_update_enabled = enable)?;
     Ok(enable)
 }
 
@@ -1144,12 +1202,57 @@ mod tests {
     use std::fs;
     use std::path::Path;
 
+    #[tokio::test]
+    async fn cancel_interrupts_a_stalled_download_without_cancelling_the_retry() {
+        let (sender, mut receiver) = tokio::sync::watch::channel(());
+        let blocked = super::cancellable::<()>(&mut receiver, std::future::pending());
+        let signal = async {
+            tokio::task::yield_now().await;
+            sender.send_replace(());
+        };
+        let (outcome, _) = tokio::time::timeout(std::time::Duration::from_secs(2), async {
+            tokio::join!(blocked, signal)
+        })
+        .await
+        .unwrap();
+        assert_eq!(outcome.unwrap_err(), super::CANCELLED);
+        let mut retry = sender.subscribe();
+        assert_eq!(super::cancellable(&mut retry, async { Ok(42) }).await, Ok(42));
+    }
+
+    #[test]
+    fn failed_download_removes_partial_files_and_leaves_siblings_alone() {
+        let dir = std::env::temp_dir().join(format!("zapret-part-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let partial = dir.join("attempt");
+        fs::create_dir(&partial).unwrap();
+        fs::write(dir.join("keep"), b"previous").unwrap();
+        {
+            let _work = super::PendingDownload(partial.clone());
+            let _file = fs::File::create(partial.join("asset.part")).unwrap();
+        }
+        assert!(!partial.exists());
+        assert_eq!(fs::read(dir.join("keep")).unwrap(), b"previous");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn semver_parses_v_prefixed_tags() {
-        assert_eq!(parse_semver("v1.0.10"), Some((1, 0, 10)));
-        assert_eq!(parse_semver("1.0.10"), Some((1, 0, 10)));
-        assert_eq!(parse_semver("v2.1"), Some((2, 1, 0)));
-        assert_eq!(parse_semver("v1.0.10-rc1"), Some((1, 0, 10)));
+        assert_eq!(parse_semver("v1.0.10"), Some(semver::Version::new(1, 0, 10)));
+        assert_eq!(parse_semver("1.0.10"), Some(semver::Version::new(1, 0, 10)));
+        assert_eq!(parse_semver("v2.1"), Some(semver::Version::new(2, 1, 0)));
+        assert_eq!(parse_semver("v1.0.10-rc1").unwrap().pre.as_str(), "rc1");
+    }
+
+    #[test]
+    fn beta_can_upgrade_to_stable_without_offering_test_builds_or_downgrades() {
+        use super::newer_stable_release;
+        assert!(newer_stable_release("1.7.0-beta.1", "v1.7.0"));
+        assert!(!newer_stable_release("1.7.0-beta.1", "v1.6.0"));
+        assert!(!newer_stable_release("1.6.0", "v1.7.0-beta.1"));
+        assert!(!newer_stable_release("1.7.0-beta.1", "v1.7.0-beta.2"));
+        assert!(!newer_stable_release("1.7.0", "v1.7.0+build.2"));
+        assert!(!newer_stable_release("1.7.0", "v1.8.0beta"));
     }
 
     #[test]
@@ -1219,8 +1322,18 @@ mod tests {
         // A shipped (non-user) list must NOT be carried over.
         fs::write(backup.join("bin/lists/list-general.txt"), "shipped\r\n").unwrap();
         fs::create_dir_all(&install).unwrap();
+        fs::create_dir_all(backup.join("configs")).unwrap();
+        fs::write(backup.join("configs/network_profiles.json"), "local-profile").unwrap();
+        for name in ["installed.txt", "unins001.exe", "unins001.dat", "unins001.msg", "unins-custom.exe"] {
+            fs::write(backup.join(name), name).unwrap();
+        }
 
         restore_user_data(&backup, &install).unwrap();
+        assert_eq!(fs::read_to_string(install.join("configs/network_profiles.json")).unwrap(), "local-profile");
+        for name in ["installed.txt", "unins001.exe", "unins001.dat", "unins001.msg"] {
+            assert_eq!(fs::read_to_string(install.join(name)).unwrap(), name);
+        }
+        assert!(!install.join("unins-custom.exe").exists());
 
         let dest = install.join("bin/lists");
         assert_eq!(

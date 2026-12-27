@@ -9,6 +9,7 @@
 //! In progress: Linux (`platform/linux`) — zapret2 ships a native Linux
 //! engine (`nfqws2`), so the port adds an implementation, not a rewrite.
 
+mod hosts_sources;
 pub mod windivert_common;
 
 #[cfg(windows)]
@@ -22,6 +23,15 @@ pub mod linux;
 
 #[cfg(target_os = "linux")]
 pub use linux::*;
+
+/// A registered sign-in task can still be disabled by the user if its
+/// companion executable is missing from the installation.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct AutostartStatus {
+    pub enabled: bool,
+    pub requires_confirmation: bool,
+    pub launcher_available: bool,
+}
 
 /// Default game-filter port range: the whole high-port space. This is the
 /// default of Flowseal's `GameFilterTCPRange` / `GameFilterUDPRange` and of

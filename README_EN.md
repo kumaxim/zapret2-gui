@@ -1,98 +1,187 @@
-<p align="center">
-  <img src="assets/logo.png" width="96" height="96" alt="zapret2" />
-</p>
-
-# zapret2-gui
+<h1 align="center">zapret2-gui</h1>
 
 <p align="center">
-  <a href="https://github.com/mqclass/zapret2-gui/releases/latest"><img src="https://img.shields.io/github/v/release/mqclass/zapret2-gui?style=flat&color=brightgreen&label=Latest%20Release" alt="Latest Release" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/releases"><img src="https://img.shields.io/github/downloads/mqclass/zapret2-gui/total?style=flat&color=blue&label=Downloads" alt="Downloads" /></a>
-  <a href="https://github.com/mqclass/zapret2-gui/stargazers"><img src="https://img.shields.io/github/stars/mqclass/zapret2-gui?style=flat&color=yellow&label=Stars" alt="Stars" /></a>
+  A free Windows app that helps you access YouTube, Discord, Telegram and other services<br />
+  when your provider uses deep packet inspection (DPI) to restrict access. No config files to edit.
 </p>
-
-A program for a free internet: no blocks, no throttling, and nobody else deciding what you may watch or read. YouTube, Discord and blocked sites open again, and the whole internet works the way it should. No VPN and no servers abroad: the bypass runs entirely on your own computer.
-
-It exists out of plain frustration. The free internet was quietly turning into a list of approved sites, and there were no decent tools against that: some look like an airplane cockpit, others die the moment the provider tightens the blocks, and the rest make you dig through forums just to turn on YouTube. Here, instead, you get a window with a single "Enable bypass" button and human words instead of technical jargon. If you don't know what DPI is, you don't need to: the program is built so that anyone can figure it out.
-
-Under the hood is the [zapret2](https://github.com/bol-van/zapret2) engine by bol-van, which fools DPI, the provider's system that inspects traffic and cuts connections to banned sites. The program archive weighs 17 megabytes, small enough to forward to a friend right in a messenger.
-
-[Download the latest version](https://github.com/mqclass/zapret2-gui/releases) · [Русский](README.md)
 
 <p align="center">
-  <img src="assets/screenshot.png" width="860" alt="zapret2-gui main window" />
+  <a href="https://github.com/mqclass/zapret2-gui/releases/latest"><img src="https://img.shields.io/github/v/release/mqclass/zapret2-gui?style=flat-square&label=Windows%20x64&color=EA580C" alt="Stable Windows x64 release" /></a>
+  <a href="https://github.com/mqclass/zapret2-gui/releases"><img src="https://img.shields.io/github/downloads/mqclass/zapret2-gui/total?style=flat-square&label=Downloads&color=475569" alt="GitHub downloads" /></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-475569?style=flat-square" alt="MIT license" /></a>
 </p>
 
-> **A word about fakes.** The program is distributed only here, on GitHub, and project news is published only in the official Telegram channel [«Незапретка»](https://t.me/zapret2_gui). The project has no YouTube pages and no mirrors on file-sharing sites. If zapret2-gui is offered to you anywhere else, that is not us, and anything could be inside.
+<p align="center">
+  <strong><a href="https://github.com/mqclass/zapret2-gui/releases/latest">Download for Windows</a></strong> ·
+  <a href="#first-launch">First launch</a> ·
+  <a href="https://t.me/zapret2_gui">Telegram</a> ·
+  <a href="https://github.com/mqclass/zapret2-gui/blob/main/SUPPORT.md">Support</a> ·
+  <a href="README.md">Русский</a>
+</p>
 
-## Features
+<p align="center">
+  <img src="assets/screenshot-en.png" width="900" alt="Home in the Dawn theme with a sun-shaped start button, service shortcuts and response times" />
+  <br />
+  <sub>Version 1.7.0 · Dawn theme · Simulated connection data</sub>
+</p>
 
-Everything on this list is already in the current version.
+I wanted zapret2-gui to be easy to use from the first launch. Choose a service on the home screen and press the start button. The app loads a preset for that service.
 
-- **One-click start.** The "Enable bypass" button and a wizard that asks "What do you want to unblock?": YouTube, Discord, or everything at once. From there the program works out on its own how to get around your provider.
-- **It repairs itself when the provider tightens the blocks.** A familiar story: yesterday everything opened, today YouTube is dead. Auto-tuning runs through the ready-made strategies (there are more than a dozen) and keeps the one that works right now. A separate watchdog keeps an eye on the bypass in the background and runs the same tuning when quality degrades, without you lifting a finger.
-- **Three bypass modes.** Full: bypass for everything. Strict: only YouTube and Discord, while games, banks, government services and torrents go direct, as if there were no bypass at all. Gaming: full plus the ports of games and voice chats, so lobbies and voice work. The modes apply to Flowseal strategies and Lua presets; they do not extend to the flagship strategy or to custom configs.
-- **Per-app split tunneling.** You can send only selected programs through the bypass, say Discord and a browser, and leave everything else direct. Or the other way round: everything through the bypass except the selected ones.
-- **Telegram without a VPN.** A built-in bridge for Telegram, for the cases when the messenger won't open through the regular bypass.
-- **Your own DNS in one click.** Cloudflare, Google, Quad9 and others instead of the provider's, plus a split mode: one DNS for blocked domains, another for the rest. The same screen has a YouTube speed test right in the program, so you can see that the bypass is not throttling your video.
-- **Diagnostics in one button.** The "Doctor" checks the network, finds conflicts with other bypass tools (GoodbyeDPI and the like), tidies up stuck processes and resets the site addresses the system has memorized (the DNS cache).
-- **It doesn't die with the window.** When you close it, the program folds into the tray, and a separate background service keeps the bypass running. Close the window through Task Manager and the bypass carries on. Stop the service, and it leaves no stuck drivers and no broken internet behind: stuck drivers and a dead network after shutdown are the eternal disease of tools like this, here the service cleans up after itself.
-- **Starts together with Windows.** Set it up once and forget it: when you sign in, the bypass turns itself on, with no extra windows or confirmations.
-- **Your own sites and configs.** A site you need still won't open? Add its domain to the list right from the window. Other people's configs are imported from .bat files, and there is a [config guide](CONFIG_GUIDE.md).
-- **Interface in three languages:** Russian, English, Ukrainian.
+The [zapret2](https://github.com/bol-van/zapret2) engine runs on your computer. The main mode works without a VPN and keeps your public IP address and location unchanged. Results depend on your provider and the type of restriction.
 
-## How to use it
+## What it does
 
-You need Windows 10 or 11, 64-bit.
+- **Service presets.** Choose YouTube, Discord & games, or Everything at once on the home screen.
+- **Automatic selection.** The app compares presets using network checks. Try a video or a voice call yourself to confirm the result.
+- **Telegram.** A built-in bridge for the desktop client and for your phone over the local network.
+- **Per-app routing.** Apply settings only to selected programs, or exclude them instead.
+- **DNS.** Provider presets, your own IPv4 addresses, and split DNS for specific domains only.
+- **Strategy watchdog.** Checks the connection periodically and can run automatic selection and switch presets when quality drops.
+- **Diagnostics.** Check response times and view logs. You can also prepare a test report in the app.
+- **Themes and languages.** Eight themes are included. The interface supports English, Russian and Ukrainian.
 
-1. Download the `zapret2-v<version>-windows-x64.zip` archive from the [releases page](https://github.com/mqclass/zapret2-gui/releases) and unpack it into any folder.
-2. Run `zapret2.exe`. The program will ask for administrator rights: they are needed by the driver that wraps traffic into the bypass.
-3. Press "Enable bypass" and answer what you want to unblock. That's all.
+## First launch
 
-If some site still doesn't open after that, add its domain on the sites tab or run auto-tuning on the strategies tab.
+Download [stable release 1.7.0](https://github.com/mqclass/zapret2-gui/releases/tag/v1.7.0) for **Windows 10 or 11, x64**.
 
-## What is responsible for what
+1. Under **Assets**, download `zapret2-v1.7.0-windows-x64-setup.exe` or `zapret2-v1.7.0-windows-x64.zip`. Skip the **Source code** archives.
+2. Run the installer and approve the Windows prompt, or extract the archive into its own folder and run `zapret2.exe`. The WinDivert network driver requires administrator privileges.
+3. On **Home**, choose **YouTube**, **Discord & games** or **Everything at once**. If you already have a preset selected, press the round start button.
+4. Click **Check now**, then try the feature you need. Play a YouTube video and skip ahead, or join a Discord voice channel and check that you can hear each other.
 
-- `zapret2.exe` is the program window: settings, strategies, diagnostics.
-- `zapret2-svc.exe` is the background service. It keeps the bypass on while the window is closed and makes sure the network stays clean after shutdown.
-- `winws2.exe` / `winws.exe` are the bypass engine by bol-van. It is the one that processes the traffic.
-- Strategies and domain lists are the ready-made bypass recipes: Flowseal presets and zapret2 Lua presets, plus the lists of which sites to send through the bypass.
-- `WinDivert` is the traffic interception driver. That is why the program needs administrator rights. The hidden-driver (Monkey) mode builds its renamed DLL from the WinDivert sources; see [docs/THIRD_PARTY_NOTICES.md](docs/THIRD_PARTY_NOTICES.md).
+To **stop the bypass**, press the round button again. Closing the window hides it in the system tray and the app keeps running. To quit completely, right-click the tray icon and choose **Выход из программы** (Exit).
 
-## Building from source
+> Download official builds from [GitHub Releases](https://github.com/mqclass/zapret2-gui/releases). The project has no file-sharing mirrors. I post project news on [Telegram](https://t.me/zapret2_gui).
 
-You need Node.js 18+, stable Rust and Tauri CLI v2.
+## Troubleshooting
+
+| Symptom | What to try |
+| --- | --- |
+| YouTube responds but a video won't load | The card checks whether a particular address responds, not the video itself. Click **Pick automatically**, then replay the same video and skip ahead. |
+| Discord text chat works but voice fails | Test audio in both directions in the same channel. Note the step where the connection fails. |
+| The app reports a conflict or fails to start a preset | Open **Diagnostics & Logs** and save the first startup error. Check whether another copy of zapret or GoodbyeDPI is running. |
+| A preset that worked yesterday stopped working | Repeat the check on the same network. Run automatic selection and compare the results before and after switching presets. |
+| I can't find the Telegram tab | In 1.7.0, open **Telegram** or press `Ctrl+4`. |
+
+If the issue persists, [file a report](https://github.com/mqclass/zapret2-gui/issues/new/choose). Please include your app and Windows versions, provider, built-in preset name and what happened after a restart. “YouTube thumbnails load and playback starts, but skipping ahead leaves the player buffering” gives me much more to work with than “nothing works.”
+
+Expand a service card and click **Prepare feedback**. Add your own test result, review the text and copy it into the issue. The app never submits feedback automatically. The template excludes IP addresses, personal profile names and logs. Keep full logs, secrets and proxy links out of public reports.
+
+## Customize your setup
+
+Most of what you need is on **Home**. Turn on **Expert** at the bottom of the sidebar for advanced settings. Press `Ctrl+K` to search commands, screens and strategies.
+
+| Goal | Where to look |
+| --- | --- |
+| Choose a preset or add a domain | Open **Presets & Hosts**. See the [configuration guide](CONFIG_GUIDE.md) for custom profiles. |
+| Apply settings only to a browser and Discord | Configure per-app routing on **Home**. You can include or exclude specific programs. |
+| Change DNS | In **Speed & DNS**, select a provider or enter custom IPv4 addresses. Split DNS applies the chosen servers only to the listed domains. |
+| Check the connection periodically | Enable the strategy watchdog in **Settings**. If quality drops repeatedly, it can run automatic selection and change the preset. |
+| Start at Windows sign-in | Enable **Autostart**. Windows requests administrator approval when a standard user signs in. |
+
+<details>
+<summary><strong>Full, strict and gaming modes</strong></summary>
+
+- **Full** applies the strategy to traffic covered by the selected preset.
+- **Strict** limits processing to the YouTube and Discord domain list.
+- **Gaming** adds ports for games and voice chat.
+
+The switch applies to compatible Flowseal and Lua presets. `zapret2 RU Ultimate` and custom profiles use their own settings.
+
+</details>
+
+<details>
+<summary><strong>Connect Telegram on a computer or phone</strong></summary>
+
+Choose **Telegram** in the sidebar. Enable the bridge, click **Open in Telegram** and confirm the connection in the client. Send a message and open a photo to check both functions.
+
+To connect a phone, enable LAN access and scan the QR code. The phone needs network access to your computer. Keep the computer and bridge running while your phone uses them. Keep the QR code and link private because they contain connection details.
+
+In **1.7.0**, you can add up to eight of your own Workers compatible with tg-ws-proxy. Stop the bridge and enter one domain per line without a path or port. Select a media route, click **Save routes** and restart the bridge. Direct mode ignores saved Workers.
+
+</details>
+
+## What's new in 1.7.0
+
+The sun doubles as the start button. In Expert mode, you can reorder or hide dashboard sections and choose which services to plot. Telegram has a dedicated tab, and each service card lets you prepare feedback.
+
+Before automatic selection on Home or Diagnostics, choose YouTube, Discord or both. This controls candidate selection, recommendations and when quick mode stops. Partial results are marked separately. Discord checks cover Gateway and CDN; test voice calls in Discord itself.
+
+Open **Expert → Speed & DNS → Test your DNS server** to compare response times with your system DNS and save a profile locally. You can test UDP, TCP, DoH, DoT or DoQ. Custom ports work with `dns.example.com:5353` and `[2001:db8::1]:5353`. For DoH, enter a full URL such as `https://dns.example.com:8443/dns-query`. Testing and saving a profile leave network settings intact. On Windows you can transfer IPv4 addresses tested over UDP on port 53 to the system DNS list.
+
+Open **Settings → Theme** to choose from six dark themes and two light ones, Mist and Daylight. You can also preview the experimental Slate design and adjust the accent color independently.
+
+On Windows, **Settings → Network and data savings** remembers successful checks for YouTube, Discord and both services separately for each network. Automatic selection checks the saved strategy for the selected goal first. Results stay current for seven days until settings or engine files change. You can name the current network or forget its profile. Enable data savings manually or let Windows' metered connection setting control it: response checks run less often, while automatic list downloads and the watchdog pause. Manual checks remain available. This reduces the app's background requests; it does not change video quality or your provider's billing rules.
+
+<p align="center">
+  <img src="assets/themes-en.png" width="820" alt="Themes including Dawn, Dusk, Aurora, Deep, Sakura, Graphite, Mist and Daylight" />
+</p>
+
+Download official builds from [GitHub Releases](https://github.com/mqclass/zapret2-gui/releases). Quit the running version from the tray before installing an update. If you find a bug, please [report it in Issues](https://github.com/mqclass/zapret2-gui/issues/new/choose).
+
+## Other platforms
+
+Windows is the primary platform. Linux and macOS builds currently support a smaller set of features.
+
+**Linux** is in development. The `dev` branch includes a GUI and service using `nfqws2` and `nftables`. Changing system DNS and applying split DNS are currently unavailable. There is no stable Linux package yet.
+
+**macOS 12+** has a separate interface with three `tpws` profiles and a domain list editor. It handles IPv4 TCP on ports 80 and 443. UDP, QUIC, Lua and per-app routing are unavailable.
+
+<details>
+<summary><strong>Install or remove a macOS test build</strong></summary>
+
+In [macOS Build](https://github.com/mqclass/zapret2-gui/actions/workflows/macos.yml), look for an available `arm64` build for Apple Silicon or `x86_64` for Intel. Move `zapret2.app` from the `.dmg` to Applications, open it and choose **Install helper**. Approve the macOS Installer prompt, choose a profile and press **Start**.
+
+Closing the window hides it in the menu bar. Launch at login opens the interface. Start traffic handling separately from the app.
+
+To uninstall, disable launch at login and choose **Remove helper**. Wait for Installer to finish, then remove the app. The domain list is stored separately in `~/Library/Application Support/zapret2/lists/domains.txt`.
+
+[Build and test the port](docs/macos-port.md) · [Signing and opening development builds](docs/macos-signing.md)
+
+</details>
+
+## For developers
+
+The UI uses React and TypeScript. Tauri 2 and Rust handle desktop integration and system commands. On Windows, `zapret2.exe` opens the UI, `zapret2-svc.exe` runs the background service and `zapret2-logon.exe` handles startup from a standard account.
+
+<details>
+<summary><strong>Preview the UI or build the Windows app</strong></summary>
+
+For the browser demo, install Git and Node.js 22 LTS with npm. The demo uses simulated data and leaves system network settings alone.
 
 ```powershell
-git clone https://github.com/mqclass/zapret2-gui.git
+git clone --branch dev https://github.com/mqclass/zapret2-gui.git
 cd zapret2-gui
-npm install
-powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
-npm run build
-cd src-tauri
-cargo build --release
+npm ci
+npm run demo
 ```
 
-The finished file: `src-tauri/target/release/zapret2-supervisor.exe`.
+For a desktop build, install stable Rust and the [Tauri prerequisites for Windows](https://v2.tauri.app/start/prerequisites/). Stop the demo server and run these commands from the repository root.
 
-## Where the binaries come from
+```powershell
+npm run lint
+npm run build
+node scripts/check-lua.mjs
+cargo test --locked --manifest-path src-tauri/Cargo.toml
+powershell -ExecutionPolicy Bypass -File scripts/setup_binaries.ps1
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml --bin zapret2-svc
+cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+```
 
-There are no compiled files in the repository, and that is verifiable. During the build, the `setup_binaries.ps1` script downloads the engine and the data from the official releases of [zapret2](https://github.com/bol-van/zapret2/releases) (v1.0.7) and [zapret-discord-youtube](https://github.com/Flowseal/zapret-discord-youtube/releases) (1.10.4), and the SHA256 checksum of every archive is written into the script in advance: if a checksum does not match the reference, the build stops. The per-app split engine `winws2-split.exe` is built from [our fork of zapret2](https://github.com/mqclass/zapret2); its address and checksum are recorded in the same place.
+The desktop frontend builds into `dist/` and the demo into `dist-demo/`. Executables appear in `src-tauri/target/release/`. The [Windows packaging workflow](https://github.com/mqclass/zapret2-gui/blob/dev/.github/workflows/build.yml) renames `zapret2-supervisor.exe` to `zapret2.exe` and includes the engine, lists and runtime files needed to run the app.
 
-## Linux
+For a clean build, the [setup script](https://github.com/mqclass/zapret2-gui/blob/dev/scripts/setup_binaries.ps1) verifies SHA-256 hashes for [zapret2 v1.0.9](https://github.com/bol-van/zapret2/releases/tag/v1.0.9) and [Flowseal 1.10.4](https://github.com/Flowseal/zapret-discord-youtube/releases/tag/1.10.4). Per-app routing uses [our zapret2 fork](https://github.com/mqclass/zapret2). Existing local binaries are not upgraded automatically.
 
-The Linux version is already written and lives in the dev branch: the same interface and service, the nfqws2 engine, traffic capture through nftables. The service and the engine are checked by automated tests and a live run on the build server, but on a home computer with an ordinary desktop nobody has put this version through its paces yet. That is why there are no Linux releases, and they will appear only after such a shakedown.
+</details>
 
-## Found a bug?
+## Help the project
 
-This program is made by one person, and one person cannot test it on every provider and every computer. Bug reports genuinely help: they are what makes the program better. If something does not work, [open an issue](https://github.com/mqclass/zapret2-gui/issues/new/choose): a short form there will suggest what to write. The most useful things to include are the program version, your internet provider, and the check result for the site that does not open — it is collected on the Diagnostics tab.
+I maintain zapret2-gui on my own, in my free time. Reports comparing two versions on the same network are particularly useful. [Report a bug](https://github.com/mqclass/zapret2-gui/issues/new/choose) · [Suggest an idea](https://github.com/mqclass/zapret2-gui/discussions/categories/ideas)
 
-## Thanks
+All features are free and will stay free. You can [contribute in rubles via CloudTips](https://pay.cloudtips.ru/p/b567c604) (SBP, T-Pay or bank card) to help cover development and server costs. [Other ways to help](SUPPORT.md) include crypto and non-financial contributions.
 
-- [bol-van](https://github.com/bol-van/zapret2) for the zapret2 engine and the DPI bypass method itself.
-- [Flowseal](https://github.com/Flowseal/zapret-discord-youtube) for the strategies and domain lists.
-- [kinlay0](https://github.com/kinlay0/zapret2-discord-youtube-strats) for the community strategy collection: 24 auto-tune strategies (double and single fake, host fake with TS, ClientHello clone, EXP and the ALT, SIMPLE FAKE, FAKE TLS AUTO, LEGACY continuations) come from it.
-- [medvedeff-true](https://github.com/medvedeff-true/Zapret-Gui) for interface ideas.
+> **xRocket addresses have changed.** Use the [current addresses](https://github.com/mqclass/zapret2-gui/blob/main/SUPPORT.md) for TRON, Ethereum and Solana. The addresses and QR codes for these networks in version 1.7.0 are outdated.
 
-## License
+Thanks to [bol-van](https://github.com/bol-van/zapret2) for the engine, [Flowseal](https://github.com/Flowseal/zapret-discord-youtube) and [kinlay0](https://github.com/kinlay0/zapret2-discord-youtube-strats) for strategies and lists, [valnesfjord](https://github.com/valnesfjord/tg-ws-proxy-rs) for the Telegram bridge and [medvedeff-true](https://github.com/medvedeff-true/Zapret-Gui) for UI ideas.
 
-MIT, see [LICENSE](LICENSE).
+[MIT license](LICENSE) · [Third-party components and licenses](docs/THIRD_PARTY_NOTICES.md)

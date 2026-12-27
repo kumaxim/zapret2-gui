@@ -4,6 +4,10 @@ import { listen } from "@tauri-apps/api/event";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import {
   Send,
+  ArrowUpRight,
+  Cable,
+  SlidersHorizontal,
+  Terminal,
   Play,
   Square,
   Loader2,
@@ -17,21 +21,22 @@ import {
   Activity,
   X,
 } from "lucide-react";
-import { TgProxyStatus, LogEntry, SupervisorState } from "../../types";
+import { TgProxyStatus, LogEntry, SupervisorState, TelegramRoutes } from "../../types";
 import { useI18n } from "../../i18n";
 import { notifyUser } from "../../utils/notify";
-import { QRCodeSVG } from "qrcode.react";
+import { isTelegramLog } from '../../utils/telegramLog';
+import { useLogEntries } from '../../utils/useEngineLogs';
+import { createEngineUptime } from '../EngineUptime';
+import './telegram.css';
+const QRCodeSVG = React.lazy(() => import("qrcode.react").then(m => ({ default: m.QRCodeSVG })));
 
 interface TelegramViewProps {
-  /** Redesign stage 4: "simple" is one compact card (status + connect);
-      "full" is the pre-redesign view, shown in expert mode. */
-  variant?: "simple" | "full";
-  logs: LogEntry[];
-  /** Switch the shell to expert mode (simple card's "settings" action). */
-  onShowExpert?: () => void;
+  variant?: "full" | "dashboard";
+  onRefreshLogs?: () => Promise<void>;
+  onOpen?: () => void;
 }
 
-type BusyKind = "idle" | "toggle" | "save" | "secret";
+type BusyKind = "idle" | "toggle" | "save" | "secret" | "routes" | "test";
 
 const SECRET_RE = /^[0-9a-fA-F]{32}$/;
 
@@ -45,21 +50,95 @@ function normalizeSecretInput(raw: string): string {
   return s.length === 34 && s.startsWith("dd") ? s.slice(2) : s;
 }
 
-const formatUptime = (secs: number, h: string, m: string, s: string) => {
+function BridgeUptime({ clock }: { clock: ReturnType<typeof createEngineUptime> }) {
+  const secs = React.useSyncExternalStore(clock.subscribe, clock.read);
+  const { t } = useI18n();
+  if (!secs) return null;
+  const { uptimeH: h, uptimeM: m, uptimeS: s } = t.telegram;
   const hrs = Math.floor(secs / 3600);
   const mins = Math.floor((secs % 3600) / 60);
   const sec = secs % 60;
-  if (hrs > 0) return `${hrs}${h} ${mins}${m} ${sec}${s}`;
-  if (mins > 0) return `${mins}${m} ${sec}${s}`;
-  return `${sec}${s}`;
-};
+  return <span className="font-mono text-ink3" title={t.telegram.uptime}>
+    {`${hrs ? `${hrs}${h} ` : ''}${hrs || mins ? `${mins}${m} ` : ''}${sec}${s}`}
+  </span>;
+}
 
-export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant = "full", logs, onShowExpert }) => {
+type BridgeStatus = Omit<TgProxyStatus, 'uptime_secs'>;
+
+// IPC deserializes a fresh object on every poll. Routes are the only nested
+// data. Compare their contents so a clock tick leaves the QR and logs alone.
+function sameBridgeStatus(prev: BridgeStatus, next: BridgeStatus): boolean {
+  const a = prev.routes, b = next.routes;
+  if (a !== b && (!a || !b || a.media !== b.media || a.workers.length !== b.workers.length ||
+    a.workers.some((worker, i) => worker !== b.workers[i]))) return false;
+  const keys = Object.keys(next) as (keyof BridgeStatus)[];
+  return keys.length === Object.keys(prev).length && keys.every(key => key === 'routes' || prev[key] === next[key]);
+}
+
+const TelegramLogRow = React.memo(({ timestamp, message }: Pick<LogEntry, 'timestamp' | 'message'>) => (
+  <div className="text-ink3 whitespace-pre-wrap break-all">
+    <span className="text-ink5">{new Date(timestamp * 1000).toTimeString().slice(0, 8)}</span>{" "}
+    {message}
+  </div>
+));
+
+// Only this panel consumes the log stream. Stop scanning once the visible tail is full.
+const TelegramLogs = React.memo(({ onRefreshLogs }: Pick<TelegramViewProps, 'onRefreshLogs'>) => {
   const { t } = useI18n();
-  const [status, setStatus] = useState<TgProxyStatus | null>(null);
+  const logs = useLogEntries();
+  const recent: LogEntry[] = [];
+  for (let i = logs.length - 1; i >= 0 && recent.length < 60; i--) {
+    if (isTelegramLog(logs[i])) recent.push(logs[i]);
+  }
+  recent.reverse();
+  return <div className="t-card proxy-block space-y-3">
+    <div className="flex items-center justify-between">
+      <h2><Terminal/>{t.telegram.logsTitle}</h2>
+      <button type="button" onClick={onRefreshLogs} className="t-btn t-btn-ghost !px-2 !py-1"
+        title={t.logs.refreshNow} aria-label={t.logs.refreshNow}>
+        <RefreshCw className="h-3.5 w-3.5" />
+      </button>
+    </div>
+    <div className="rounded-panel border border-line bg-app p-3 min-h-16 max-h-56 overflow-y-auto select-text font-mono text-[11px] leading-relaxed">
+      {recent.length === 0 ? <span className="text-ink5">{t.telegram.noLogs}</span> : recent.map((line, i) => (
+        <TelegramLogRow key={line.sequence ?? line.id ?? i} timestamp={line.timestamp} message={line.message}/>
+      ))}
+    </div>
+  </div>;
+});
+
+export const TelegramView = React.memo(({ variant = 'full', onOpen, onRefreshLogs }: TelegramViewProps) => {
+  if (variant === 'dashboard') return <TelegramControls variant={variant} onOpen={onOpen}/>;
+  return <div className="telegram-view space-y-4">
+    <TelegramControls variant={variant}/>
+    <TelegramLogs onRefreshLogs={onRefreshLogs}/>
+  </div>;
+});
+
+const TelegramControls = React.memo(({ variant, onOpen }: Pick<TelegramViewProps, 'variant' | 'onOpen'>) => {
+  const { t } = useI18n();
+  const [clock] = useState(createEngineUptime);
+  const [status, setStatus] = useState<BridgeStatus | null>(null);
+  const lastStatus = useRef<BridgeStatus | null>(null);
   const [busy, setBusy] = useState<BusyKind>("idle");
-  const [portInput, setPortInput] = useState("1443");
-  const [secretInput, setSecretInput] = useState("");
+  const [portDraft, setPortInput] = useState<string>();
+  const [secretDraft, setSecretInput] = useState<string>();
+  const portInput = portDraft ?? String(status?.port ?? 1443);
+  const secretInput = secretDraft ?? status?.secret ?? '';
+  const [workerDraft, setWorkerDraft] = useState<string>();
+  const [mediaDraft, setMediaDraft] = useState<TelegramRoutes['media']>();
+  const workers = workerDraft ?? status?.routes?.workers.join('\n') ?? '';
+  const media = mediaDraft ?? status?.routes?.media ?? 'inherit';
+  const [routesSaved, setRoutesSaved] = useState(false);
+  const routesDirty = workerDraft !== undefined || mediaDraft !== undefined;
+  const request = useRef(0);
+  const reading = useRef<Promise<void> | null>(null);
+  const readAgain = useRef(false);
+  const toggling = useRef(false);
+  const pendingToggle = useRef<'running' | 'stopped' | null>(null);
+  const testRevision = useRef(0);
+  const [unavailable, setUnavailable] = useState(false);
+  const pollError = unavailable ? t.telegram.statusUnavailable : null;
   const [copiedKey, setCopiedKey] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const copyTimer = useRef<number | null>(null);
@@ -96,31 +175,98 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     if (status?.unreachable_trip_count !== undefined) setUnreachableDismissed(false);
   }, [status?.unreachable_trip_count]);
 
-  const refresh = useCallback(async () => {
-    try {
-      const s = await invoke<TgProxyStatus>("get_tgproxy_status");
-      setStatus(s);
-      // T9: the 5s poll must not wipe a port the user is typing — same
-      // activeElement guard as the secret field below.
-      setPortInput((prev) => (document.activeElement?.tagName === "INPUT" ? prev : String(s.port)));
-      setSecretInput((prev) => (document.activeElement?.tagName === "INPUT" ? prev : s.secret));
-    } catch (e) {
-      console.error("Failed to fetch tgproxy status:", e);
+  // A status tick, a service event and restoring the window can coincide.
+  // Wait for one fresh read after the latest event, including for callers
+  // that must confirm a completed command before releasing their controls.
+  const refresh = useCallback(() => {
+    request.current++;
+    if (reading.current) {
+      readAgain.current = true;
+      return reading.current;
     }
-  }, []);
+    const read = async () => {
+      do {
+        readAgain.current = false;
+        const id = request.current;
+        try {
+          const { uptime_secs, ...s } = await invoke<TgProxyStatus>('get_tgproxy_status');
+          if (id !== request.current) continue;
+          clock.publish(s.state === 'running' ? uptime_secs : 0);
+          if (!lastStatus.current || !sameBridgeStatus(lastStatus.current, s)) {
+            lastStatus.current = s;
+            setStatus(s);
+          }
+          setUnavailable(false);
+        } catch {
+          if (id === request.current) setUnavailable(true);
+        }
+      } while (readAgain.current);
+      reading.current = null;
+    };
+    reading.current = read();
+    return reading.current;
+  }, [clock]);
+
+  // A successful start command only queues the listener. Wait for a live
+  // state after the command, including when the bind fails asynchronously.
+  useEffect(() => {
+    const target = pendingToggle.current;
+    if (!target || busy === 'toggle' || !status) return;
+    if (unavailable) {
+      pendingToggle.current = null;
+      return;
+    }
+    if (status.state === 'starting' || status.state === 'stopping') return;
+    pendingToggle.current = null;
+    if (status.state === target) {
+      const text = t.telegram;
+      if (target === 'running') void notifyUser(text.notifyStartedTitle, text.notifyStartedBody);
+      else void notifyUser(text.notifyStoppedTitle, text.notifyStoppedBody);
+    } else if (status.state === 'error' && status.last_error) {
+      void notifyUser(t.telegram.notifyErrorTitle, status.last_error);
+    }
+  }, [busy, status, unavailable, t]);
 
   useEffect(() => {
-    refresh();
-    const unlistenPromise = listen<SupervisorState>("tgproxy-state", () => {
-      refresh();
-    });
-    const timer = setInterval(refresh, 5000);
+    let disposed = false;
+    const poll = () => {
+      if (disposed) return;
+      if (document.hidden) readAgain.current = false;
+      else if (!toggling.current) void refresh();
+    };
+    const unlistenPromise = listen<SupervisorState>("tgproxy-state", poll);
+    poll();
+    document.addEventListener("visibilitychange", poll);
     return () => {
-      clearInterval(timer);
+      disposed = true;
+      request.current++;
+      readAgain.current = false;
+      document.removeEventListener("visibilitychange", poll);
       unlistenPromise.then((unlisten) => unlisten());
       if (copyTimer.current) window.clearTimeout(copyTimer.current);
     };
   }, [refresh]);
+
+  // A failed poll should not disable retries. Events refresh immediately.
+  useEffect(() => {
+    let disposed = false;
+    let timer: number | undefined;
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (disposed || document.hidden) return;
+      timer = window.setTimeout(async () => {
+        if (!document.hidden && !toggling.current) await (reading.current ?? refresh());
+        schedule();
+      }, !unavailable && status?.state === 'stopped' ? 30000 : 5000);
+    };
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      disposed = true;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [status?.state, unavailable, refresh]);
 
   const fail = useCallback(
     (e: unknown) => {
@@ -132,42 +278,47 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
   );
 
   const handleToggle = useCallback(async () => {
-    if (!status || busy !== "idle") return;
+    if (toggling.current || !status || (busy !== 'idle' && busy !== 'test')) return;
+    // A command can emit both transitional and final events before it
+    // returns. Read once after it completes, then accept later events again.
+    toggling.current = true;
+    request.current++;
+    readAgain.current = false;
+    testRevision.current++;
     const running = status.state === "running";
     setBusy("toggle");
     setError(null);
     try {
-      if (running) {
-        await invoke("stop_tgproxy");
-        await notifyUser(t.telegram.notifyStoppedTitle, t.telegram.notifyStoppedBody);
-      } else {
-        await invoke("start_tgproxy");
-        await notifyUser(t.telegram.notifyStartedTitle, t.telegram.notifyStartedBody);
-      }
-      await refresh();
+      if (running) await invoke('stop_tgproxy');
+      else await invoke('start_tgproxy');
+      pendingToggle.current = running ? 'stopped' : 'running';
     } catch (e) {
+      pendingToggle.current = null;
       fail(e);
     } finally {
+      toggling.current = false;
+      await refresh();
       setBusy("idle");
     }
-  }, [status, busy, refresh, fail, t]);
+  }, [status, busy, refresh, fail]);
 
   const handleGenerateSecret = useCallback(async () => {
     if (busy !== "idle") return;
     setBusy("secret");
     setError(null);
     try {
-      const secret = await invoke<string>("regenerate_tgproxy_secret");
-      setSecretInput(secret);
+      await invoke<string>("regenerate_tgproxy_secret");
+      setSecretInput(undefined);
+      await refresh();
     } catch (e) {
       fail(e);
     } finally {
       setBusy("idle");
     }
-  }, [busy, fail]);
+  }, [busy, fail, refresh]);
 
   const handleModeChange = useCallback(
-    async (mode: string) => {
+    async (mode: TgProxyStatus['mode']) => {
       if (busy !== "idle" || status?.mode === mode) return;
       setBusy("save");
       setError(null);
@@ -183,21 +334,48 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     [busy, status, refresh, fail]
   );
 
-  const [testResult, setTestResult] = useState<string | null>(null);
+  const [testResult, setTestResult] = useState<number | null>(null);
+  useEffect(() => {
+    setTestResult(null);
+    setBusy(prev => prev === 'test' ? 'idle' : prev);
+    return () => { testRevision.current++; };
+  }, [status?.state, status?.mode, status?.port, unavailable]);
   const handleTestConnection = useCallback(async () => {
     if (busy !== "idle") return;
-    setBusy("save");
+    const revision = ++testRevision.current;
+    setBusy("test");
     setError(null);
     setTestResult(null);
     try {
       const ms = await invoke<number>("test_tgproxy_connection");
-      setTestResult(t.telegram.testOk.replace("{ms}", String(ms)));
+      if (revision === testRevision.current) setTestResult(ms);
     } catch (e) {
-      fail(e);
+      if (revision === testRevision.current) fail(e);
     } finally {
-      setBusy("idle");
+      if (revision === testRevision.current) {
+        setBusy('idle');
+        if (!document.hidden) void refresh();
+      }
     }
-  }, [busy, fail, t]);
+  }, [busy, fail, refresh]);
+
+  async function saveRoutes() {
+    const routes: TelegramRoutes = { workers: workers.split(/[\s,]+/).filter(Boolean), media };
+    if (media === 'worker' && !routes.workers.length) return setError(t.telegram.badWorkers);
+    setBusy('routes');
+    setError(null);
+    try {
+      await invoke('set_tgproxy_routes', { routes });
+      await refresh();
+      setWorkerDraft(undefined);
+      setMediaDraft(undefined);
+      setRoutesSaved(true);
+    } catch (e) {
+      fail(String(e).includes('invalid Worker') ? t.telegram.badWorkers : e);
+    } finally {
+      setBusy('idle');
+    }
+  }
 
   const handleLanToggle = useCallback(
     async (enabled: boolean) => {
@@ -217,7 +395,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
   );
 
   const qrLink =
-    status?.lan_enabled && status?.lan_ip && (status?.link_secret || status?.secret)
+    !unavailable && status?.lan_enabled && status?.lan_ip && (status?.link_secret || status?.secret)
       ? `https://t.me/proxy?server=${status.lan_ip}&port=${status.port}&secret=${status.link_secret || status.secret}`
       : null;
 
@@ -235,6 +413,8 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     setError(null);
     try {
       await invoke("set_tgproxy_config", { port, secret: normalizeSecretInput(secretInput) });
+      setPortInput(undefined);
+      setSecretInput(undefined);
       await notifyUser(t.telegram.notifyStoppedTitle, t.telegram.settingsSaved);
       await refresh();
     } catch (e) {
@@ -264,25 +444,18 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     }
   }, [status, fail]);
 
-  const tgLogs = logs.filter((l) => l.message.startsWith("[tg-bridge]")).slice(-60);
-
-  const state = status?.state ?? "stopped";
+  const state = unavailable ? 'error' : status?.state ?? 'stopped';
   const isRunning = state === "running";
   const isStarting = state === "starting";
   const isStopping = state === "stopping";
   const isTransitioning = isStarting || isStopping;
+  const locked = !status || unavailable || isRunning || isTransitioning || busy !== 'idle';
   const isError = state === "error";
   const hasSecret = !!status?.secret;
 
-  const pillClass = isRunning
-    ? "border-accent-line bg-okwash text-accent"
-    : isError
-    ? "border-danger-line bg-danger-wash text-ink"
-    : isTransitioning
-    ? "border-warnline bg-warnwash text-ink2"
-    : "border-line bg-raise/60 text-ink4";
-
-  const stateLabel = isRunning
+  const stateLabel = unavailable ? t.expert.noData : !status
+    ? t.diagnostics.checking
+    : isRunning
     ? t.telegram.running
     : isStarting
     ? t.telegram.starting
@@ -292,9 +465,6 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     ? t.telegram.error
     : t.telegram.stopped;
 
-  // The two secret banners are functional, not decorative: they stay
-  // in the simple view too (redesign stage 4), so they live in one
-  // shared fragment used by both variants. Conditions are unchanged.
   const bridgeBanners = (
     <>
       {/* Stale-secret banner: persistent while the backend state is live,
@@ -392,219 +562,131 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
     </>
   );
 
-  // Redesign stage 4, simple view: one compact card — bridge status
-  // and the connect action — plus the functional banners above.
-  // Connection parameters, settings (mode, LAN, QR, port, secret)
-  // and logs live in the full view.
-  if (variant === "simple") {
+  // Rejected clients alone tell us nothing about the upstream connection.
+  // The service flags repeated failures separately.
+  const recentRejections = isRunning && status?.bad_handshake_count && !status.stale_secret_detected && !status.secret_rotated
+    ? t.telegram.recentRejections.replace('{count}', String(status.bad_handshake_count))
+    : null;
+  const dashboardDegradedReason = status?.telegram_unreachable
+    ? t.telegram.unreachableTitle
+    : status?.stale_secret_detected
+    ? t.telegram.staleTitle
+    : status?.secret_rotated
+    ? t.telegram.rotatedTitle
+    : status?.degraded_reason
+    ? status.degraded_reason
+    : isRunning && status?.last_error
+    ? status.last_error
+    : null;
+
+  const proxyStatus = <span className="proxy-state" data-state={state}>
+    <span role="status">{stateLabel}</span>
+    {isRunning && <BridgeUptime clock={clock} />}
+  </span>;
+  const toggle = unavailable ? <button type="button" onClick={refresh} className="t-btn t-btn-ghost proxy-retry">
+    <RefreshCw size={15}/>{t.telegram.retryStatus}
+  </button> : <button type="button" onClick={handleToggle}
+    disabled={!status || isTransitioning || (busy !== 'idle' && busy !== 'test')}
+    className={`t-btn proxy-toggle ${isRunning ? 't-btn-danger' : variant === 'dashboard' ? 't-btn-ghost' : 't-btn-primary'}`}>
+    {busy === 'toggle' || isTransitioning ? <Loader2 size={15} className="animate-spin"/> : isRunning ? <Square size={14}/> : <Play size={15}/>}
+    {isTransitioning ? stateLabel : isRunning ? t.telegram.disable : t.telegram.enable}
+  </button>;
+
+  if (variant === "dashboard") {
     return (
-      <div className="space-y-3">
-        <div className="t-card p-4 space-y-3">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-3 min-w-0">
-              <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-accent-wash text-accent border border-accent-line">
-                <Send className="h-4 w-4 shrink-0" />
-              </div>
-              <h3 className="text-xs font-semibold text-ink truncate">{t.telegram.title}</h3>
-            </div>
-            <span
-              className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold tracking-wide uppercase shrink-0 ${pillClass}`}
-            >
-              <span
-                className={`h-2 w-2 rounded-full ${
-                  isRunning
-                    ? "bg-accent"
-                    : isTransitioning
-                    ? "bg-ink3 animate-pulse"
-                    : isError
-                    ? "bg-ink2"
-                    : "bg-ink5"
-                }`}
-              />
-              {stateLabel}
-            </span>
-          </div>
-
-          {isRunning && (status?.uptime_secs ?? 0) > 0 && (
-            <span className="block text-xs font-mono text-ink4">
-              {t.telegram.uptime}:{" "}
-              {formatUptime(
-                status?.uptime_secs ?? 0,
-                t.telegram.uptimeH,
-                t.telegram.uptimeM,
-                t.telegram.uptimeS
-              )}
-            </span>
-          )}
-
-          {(error || status?.last_error) && (
-            <div className="flex items-start gap-2 rounded-panel border border-danger-line bg-danger-wash p-3 text-xs text-ink2">
-              <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
-              <span>
-                <span className="font-semibold">{t.telegram.lastError}: </span>
-                {error ?? status?.last_error}
-              </span>
-            </div>
-          )}
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              onClick={handleToggle}
-              disabled={busy !== "idle"}
-              className={`t-btn ${isRunning ? "t-btn-danger" : "t-btn-primary"}`}
-            >
-              {busy === "toggle" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : isRunning ? (
-                <Square className="h-4 w-4" />
-              ) : (
-                <Play className="h-4 w-4" />
-              )}
-              {isRunning ? t.telegram.disable : t.telegram.enable}
-            </button>
-            {isRunning && (
-              <button
-                onClick={handleOpenInTelegram}
-                disabled={!hasSecret}
-                className="t-btn t-btn-accent-soft"
-              >
-                <ExternalLink className="h-4 w-4" />
-                {t.telegram.openInTelegram}
+      <div className="t-card proxy-summary">
+        <div className="min-w-0">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1">
+              <button type="button" className="proxy-open" onClick={onOpen}>
+                <Send size={18}/>{t.telegram.title}<ArrowUpRight size={14}/>
               </button>
+              {proxyStatus}
+              {isRunning && dashboardDegradedReason && (
+                <span className="inline-flex items-center gap-1 rounded-full border border-amber-400/30 bg-amber-500/10 px-2 py-0.5 text-[10px] font-semibold text-amber-300">
+                  <AlertTriangle className="h-3 w-3" />
+                  {t.telegram.degraded}
+                </span>
+              )}
+            </div>
+            {isRunning && dashboardDegradedReason && (
+              <p className="text-[11px] text-amber-300/90 truncate mt-1" title={dashboardDegradedReason}>
+                {dashboardDegradedReason}
+              </p>
             )}
-            {onShowExpert && (
-              <button
-                type="button"
-                onClick={onShowExpert}
-                className="text-[11px] font-medium text-accent-soft hover:text-accent transition-colors cursor-pointer ml-auto"
-              >
-                {t.dnsTab.bridgeSettings} →
-              </button>
+            {recentRejections && !dashboardDegradedReason && !error && (
+              <p className="text-[11px] text-ink3 mt-1">{recentRejections}</p>
             )}
-          </div>
+            {(!isRunning || !dashboardDegradedReason) && (error || pollError || status?.last_error) && (
+              <p className="text-[11px] text-rose-300 truncate mt-1" title={pollError ?? error ?? status?.last_error ?? ""}>
+                {pollError ?? error ?? status?.last_error}
+              </p>
+            )}
         </div>
-        {bridgeBanners}
+        {toggle}
       </div>
     );
   }
 
   return (
-    <div className="space-y-4 pb-6">
+    <>
       {/* Header / status card */}
-      <div className="t-card p-6">
-        <div className="flex flex-col md:flex-row md:items-center justify-between gap-6">
-          <div className="space-y-3">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-control bg-accent-wash text-accent border border-accent-line">
-                <Send className="h-5 w-5" />
-              </div>
-              <div>
-                <h2 className="text-lg font-semibold text-ink">{t.telegram.title}</h2>
-                <p className="text-xs text-ink4">{t.telegram.subtitle}</p>
-              </div>
-            </div>
-            <div className="flex flex-wrap items-center gap-3">
-              <span
-                className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold tracking-wide uppercase ${pillClass}`}
-              >
-                <span
-                  className={`h-2 w-2 rounded-full ${
-                    isRunning
-                      ? "bg-accent"
-                      : isTransitioning
-                      ? "bg-ink3 animate-pulse"
-                      : isError
-                      ? "bg-ink2"
-                      : "bg-ink5"
-                  }`}
-                />
-                {stateLabel}
-              </span>
-              {isRunning && (status?.uptime_secs ?? 0) > 0 && (
-                <span className="text-xs font-mono text-ink4">
-                  {t.telegram.uptime}:{" "}
-                  {formatUptime(
-                    status?.uptime_secs ?? 0,
-                    t.telegram.uptimeH,
-                    t.telegram.uptimeM,
-                    t.telegram.uptimeS
-                  )}
-                </span>
-              )}
-            </div>
-            {(error || status?.last_error) && (
-              <div className="flex items-start gap-2 rounded-panel border border-danger-line bg-danger-wash p-3 text-xs text-ink2">
+      <section className="t-card proxy-banner">
+        <div className="proxy-heading">
+          <div>
+            {proxyStatus}
+            <h1>{t.telegram.title}</h1>
+            <p className="text-[13px] text-ink2">{t.telegram.subtitle}</p>
+          </div>
+          <svg className="proxy-flight" aria-hidden viewBox="0 0 190 112" fill="none" stroke="currentColor">
+            <path d="M0 84C40 105 83 88 77 63C72 40 44 59 62 74S100 79 129 49" strokeDasharray="4 5" opacity=".65"/>
+            <circle cx="143" cy="39" r="34" opacity=".18"/><circle cx="143" cy="39" r="45" opacity=".12"/>
+            <path d="M120 39 164 18 148 62 141 44Z" fill="currentColor" fillOpacity=".22" strokeWidth="2" strokeLinejoin="round"/>
+            <path d="M141 44 164 18" strokeWidth="2"/>
+          </svg>
+          {toggle}
+        </div>
+        <p className="proxy-note"><Info size={14}/>{t.telegram.embeddedNote}</p>
+            {(error || pollError || status?.last_error || status?.degraded_reason) && (
+              <div role="alert" className="m-3 flex items-start gap-2 rounded-panel border border-danger-line bg-danger-wash p-3 text-xs text-ink2 break-words">
                 <AlertTriangle className="h-4 w-4 shrink-0 mt-0.5" />
                 <span>
                   <span className="font-semibold">{t.telegram.lastError}: </span>
-                  {error ?? status?.last_error}
+                  {pollError ?? error ?? status?.last_error ?? status?.degraded_reason}
                 </span>
               </div>
             )}
-          </div>
-
-          <div className="flex flex-col gap-2 min-w-[220px]">
-            <button
-              onClick={handleToggle}
-              disabled={busy !== "idle"}
-              className={`t-btn ${isRunning ? "t-btn-danger" : "t-btn-primary"}`}
-            >
-              {busy === "toggle" ? (
-                <Loader2 className="h-4 w-4 animate-spin" />
-              ) : isRunning ? (
-                <Square className="h-4 w-4" />
-              ) : (
-                <Play className="h-4 w-4" />
-              )}
-              {isRunning ? t.telegram.disable : t.telegram.enable}
-            </button>
-            <p className="text-[11px] leading-relaxed text-ink4">{t.telegram.embeddedNote}</p>
-          </div>
-        </div>
-      </div>
+      </section>
 
       {bridgeBanners}
 
       {/* Connection parameters */}
-        <div className="t-card p-6 space-y-4 hover-lift stagger-item"
-          style={{ "--stagger-i": 0 } as React.CSSProperties}>
-          <h3 className="text-sm font-semibold text-ink">{t.telegram.connectionTitle}</h3>
-          <p className="text-xs text-ink4 leading-relaxed">{t.telegram.connectionHint}</p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+        <div className="t-card proxy-block space-y-3">
+          <h2><Cable/>{t.telegram.connectionTitle}</h2>
+          <p className="text-xs text-ink3 leading-relaxed">{t.telegram.connectionHint}</p>
+          {recentRejections && <p className="text-xs text-ink2">{recentRejections}</p>}
+          <div className="proxy-fields">
             {(
               [
-                { key: "host", label: t.telegram.host, value: status?.host ?? "127.0.0.1" },
+                { key: "host", label: t.telegram.host, value: status?.lan_ip || '127.0.0.1' },
                 { key: "port", label: t.telegram.port, value: String(status?.port ?? 1443) },
                 {
                   key: "secret",
                   label: t.telegram.secret,
-                  // Show the secret as Telegram sees it (with the `dd`
-                  // marker from the tg:// link), not the raw key — the
-                  // two used to look like different secrets.
-                  value: status?.link_secret || status?.secret || t.telegram.secretEmpty,
-                  mono: true,
-                  secret: true,
+                  value: status?.link_secret || status?.secret || '',
                 },
               ] as const
             ).map((f) => (
               <div key={f.key} className="rounded-panel border border-line bg-cardin p-3">
-                <div className="text-[11px] uppercase tracking-wide text-ink5 mb-1">{f.label}</div>
+                <div className="text-[11px] text-ink3 mb-1">{f.label}</div>
                 <div className="flex items-center justify-between gap-2">
-                  <span
-                    className={`text-sm truncate ${
-                      "secret" in f && f.secret && !hasSecret
-                        ? "text-ink5 italic"
-                        : "font-mono text-ink"
-                    }`}
-                    title={f.value}
-                  >
-                    {f.value}
+                  <span className="text-[12px] truncate font-mono text-ink" title={!status || unavailable || f.key === 'secret' ? undefined : f.value}>
+                    {!status || unavailable ? '—' : f.key === 'secret' ? (hasSecret ? '••••••••••••' : '—') : f.value}
                   </span>
-                  {f.value && (
+                  {status && !unavailable && f.value && (
                     <button
                       onClick={() => handleCopy(f.key, f.value)}
                       className="t-btn t-btn-ghost !px-2 !py-1"
-                      title={t.telegram.copy}
+                      title={`${t.telegram.copy} · ${f.label}`}
                     >
                       {copiedKey === f.key ? (
                         <Check className="h-3.5 w-3.5 text-accent" />
@@ -617,10 +699,11 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
               </div>
             ))}
           </div>
+          {status && !unavailable && !hasSecret && <p className="text-xs text-ink3">{t.telegram.secretEmpty}</p>}
           <div className="flex flex-wrap items-center gap-2">
             <button
               onClick={handleOpenInTelegram}
-              disabled={!hasSecret}
+              disabled={unavailable || !status?.tg_link}
               className="t-btn t-btn-accent-soft"
             >
               <ExternalLink className="h-4 w-4" />
@@ -629,7 +712,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
             {copiedKey === "tg_link" && (
               <span className="text-xs text-accent">{t.telegram.copied}</span>
             )}
-            {hasSecret && (
+            {!unavailable && status?.tg_link && (
               <button
                 onClick={() => handleCopy("tg_link", status?.tg_link ?? "")}
                 className="t-btn t-btn-ghost"
@@ -645,7 +728,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                 className="t-btn t-btn-ghost"
                 title={t.telegram.testHint}
               >
-                {busy === "save" ? (
+                {busy === "test" ? (
                   <Loader2 className="h-4 w-4 animate-spin" />
                 ) : (
                   <Activity className="h-4 w-4" />
@@ -653,19 +736,21 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                 {t.telegram.testButton}
               </button>
             )}
-            {testResult && (
-              <span className="text-xs text-accent">{testResult}</span>
+            {isRunning && testResult !== null && !status?.degraded_reason && !status?.telegram_unreachable && (
+              <span className="text-xs text-accent" role="status">{t.telegram.testOk.replace('{ms}', String(testResult))}</span>
             )}
           </div>
         </div>
 
           {/* Settings */}
-          <div className="t-card p-6 space-y-4 hover-lift stagger-item"
-            style={{ "--stagger-i": 1 } as React.CSSProperties}>
-            <h3 className="text-sm font-semibold text-ink">{t.telegram.settingsTitle}</h3>
+          <div className="t-card proxy-block space-y-4">
+            <div className="flex items-center justify-between gap-3">
+              <h2><SlidersHorizontal/>{t.telegram.settingsTitle}</h2>
+              {isRunning && <span className="text-xs text-ink4">{t.telegram.mustStopFirst}</span>}
+            </div>
             <div className="space-y-1.5">
               <span className="text-xs text-ink4">{t.telegram.modeLabel}</span>
-              <div className="flex gap-2">
+              <div className="proxy-modes" role="group" aria-label={t.telegram.modeLabel}>
                 {(
                   [
                     ["auto", t.telegram.modeAuto, t.telegram.modeAutoDesc],
@@ -676,34 +761,56 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                   <button
                     key={value}
                     onClick={() => handleModeChange(value)}
-                    disabled={isRunning || busy !== "idle"}
+                    disabled={locked}
+                    aria-pressed={status?.mode === value}
                     title={desc}
-                    className={
-                      status?.mode === value
-                        ? "t-btn t-btn-primary flex-1"
-                        : "t-btn t-btn-ghost flex-1"
-                    }
+                    className="t-btn"
                   >
-                    {label}
+                    {status?.mode === value && <Check size={14}/>}{label}
                   </button>
                 ))}
               </div>
               <p className="text-xs text-ink4">
                 {
                   {
+                    auto: t.telegram.modeAutoDesc,
                     cfproxy: t.telegram.modeCfproxyDesc,
                     direct: t.telegram.modeDirectDesc,
-                  }[status?.mode ?? ""] ?? t.telegram.modeAutoDesc
+                  }[status?.mode ?? "auto"]
                 }
               </p>
             </div>
+            {status?.routes && <fieldset disabled={locked || status.mode === 'direct'}
+              className="rounded-panel border border-line bg-cardin p-4 space-y-3 disabled:opacity-65">
+              <label className="block text-xs font-semibold text-ink">Cloudflare Workers
+                <textarea rows={2} spellCheck={false} value={workers} placeholder="example.workers.dev"
+                  onChange={e => setWorkerDraft(e.target.value)}
+                  className="t-input mt-2 w-full resize-y font-mono text-xs" />
+              </label>
+              <p className="text-xs leading-relaxed text-ink4">{t.telegram.workersHint}</p>
+              <div className="flex flex-wrap items-end gap-3">
+                <label className="text-xs text-ink3 flex-1">{t.telegram.media}
+                  <select className="t-input block mt-1 w-full" value={media}
+                    onChange={e => setMediaDraft(e.target.value as TelegramRoutes['media'])}>
+                    <option value="inherit">{t.telegram.inherit}</option>
+                    <option value="direct">{t.telegram.modeDirect}</option>
+                    <option value="worker">{t.telegram.workerFirst}</option>
+                  </select>
+                </label>
+                <button type="button" className="t-btn t-btn-accent-soft" disabled={!routesDirty} onClick={saveRoutes}>
+                  {busy === 'routes' ? <Loader2 size={14} className="animate-spin"/> : <Check size={14}/>}
+                  {routesSaved && !routesDirty ? t.telegram.routesSaved : t.telegram.saveRoutes}
+                </button>
+              </div>
+              {error === t.telegram.badWorkers && <p role="alert" className="text-xs text-rose-400">{error}</p>}
+            </fieldset>}
             <div className="space-y-1.5">
               <label className="flex items-center gap-3 cursor-pointer">
                 <input
                   type="checkbox"
                   checked={status?.lan_enabled ?? false}
                   onChange={(e) => handleLanToggle(e.target.checked)}
-                  disabled={isRunning || busy !== "idle"}
+                  disabled={locked}
                   className="h-4 w-4 rounded accent-accent cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
                 />
                 <span className="text-xs text-ink4">{t.telegram.lanLabel}</span>
@@ -712,12 +819,14 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
               {qrLink && (
                 <div className="flex items-start gap-4 pt-2">
                   <div className="bg-white p-2 rounded-lg shrink-0">
-                    <QRCodeSVG value={qrLink} size={140} level="M" />
+                    <React.Suspense fallback={<div className="w-[140px] h-[140px]"/>}>
+                      <QRCodeSVG value={qrLink} size={140} level="M" />
+                    </React.Suspense>
                   </div>
                   <div className="space-y-1">
                     <p className="text-xs font-medium text-ink">{t.telegram.qrTitle}</p>
                     <p className="text-xs text-ink4">{t.telegram.qrHint}</p>
-                    <p className="text-xs font-mono text-ink4 break-all">{qrLink}</p>
+                    <p className="text-xs font-mono text-ink4">{status?.lan_ip}:{status?.port}</p>
                   </div>
                 </div>
               )}
@@ -731,7 +840,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                   max={65535}
                   value={portInput}
                   onChange={(e) => setPortInput(e.target.value)}
-                  disabled={isRunning || busy !== "idle"}
+                  disabled={locked}
                   className="t-input w-full font-mono"
                 />
               </label>
@@ -739,17 +848,19 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                 <span className="text-xs text-ink4">{t.telegram.secretLabel}</span>
                 <div className="flex gap-2">
                   <input
-                    type="text"
+                    type="password"
+                    autoComplete="off"
+                    aria-label={t.telegram.secretLabel}
                     value={secretInput}
                     onChange={(e) => setSecretInput(e.target.value)}
-                    disabled={isRunning || busy !== "idle"}
+                    disabled={locked}
                     placeholder="—"
                     spellCheck={false}
                     className="t-input w-full font-mono"
                   />
                   <button
                     onClick={handleGenerateSecret}
-                    disabled={isRunning || busy !== "idle"}
+                    disabled={locked}
                     className="t-btn t-btn-ghost shrink-0"
                     title={t.telegram.generateSecret}
                   >
@@ -765,7 +876,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
             <div className="flex items-center gap-3">
               <button
                 onClick={handleSave}
-                disabled={isRunning || busy !== "idle"}
+                disabled={locked}
                 className="t-btn t-btn-primary"
               >
                 {busy === "save" ? (
@@ -775,9 +886,7 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
                 )}
                 {t.telegram.saveSettings}
               </button>
-              {isRunning && (
-                <span className="text-xs text-ink4">{t.telegram.mustStopFirst}</span>
-              )}
+              {(error === t.telegram.badPort || error === t.telegram.badSecret) && <span role="alert" className="text-xs text-rose-400">{error}</span>}
             </div>
           </div>
 
@@ -787,30 +896,6 @@ export const TelegramView: React.FC<TelegramViewProps> = React.memo(({ variant =
             <span>{t.telegram.parallelNote}</span>
           </div>
 
-          {/* Logs */}
-          <div className="t-card p-6 space-y-3 hover-lift stagger-item"
-            style={{ "--stagger-i": 2 } as React.CSSProperties}>
-            <div className="flex items-center justify-between">
-              <h3 className="text-sm font-semibold text-ink">{t.telegram.logsTitle}</h3>
-              <button onClick={refresh} className="t-btn t-btn-ghost !px-2 !py-1" title={t.telegram.logsTitle}>
-                <RefreshCw className="h-3.5 w-3.5" />
-              </button>
-            </div>
-            <div className="rounded-panel border border-line bg-app p-3 h-56 overflow-y-auto font-mono text-[11px] leading-relaxed">
-              {tgLogs.length === 0 ? (
-                <span className="text-ink5">{t.telegram.noLogs}</span>
-              ) : (
-                tgLogs.map((l, i) => (
-                  <div key={i} className="text-ink3 whitespace-pre-wrap break-all">
-                    <span className="text-ink5">
-                      {new Date(l.timestamp * 1000).toTimeString().split(" ")[0]}
-                    </span>{" "}
-                    {l.message}
-                  </div>
-                ))
-              )}
-            </div>
-          </div>
-    </div>
+    </>
   );
 });

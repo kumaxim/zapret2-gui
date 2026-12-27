@@ -7,12 +7,13 @@ import {
   ClassifierStage,
   Diagnosis,
   DiagnosisClass,
-  SupervisorStatusResponse,
+  EngineSnapshot,
 } from "../types";
 import { useI18n } from "../i18n";
 import { formatErrorMessage } from "../utils/error";
 import {
   isProbeCycleRunning,
+  liveStatus,
   setClassifierModalOpenFlag,
   setProbeCycleRunning,
 } from "../utils/watchdog";
@@ -75,6 +76,7 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
   const [dnsApplied, setDnsApplied] = useState(false);
   const [dnsBusy, setDnsBusy] = useState(false);
   const mountedRef = useRef(true);
+  const confirmedRun = useRef<EngineSnapshot | null>(null);
 
   useEffect(() => {
     mountedRef.current = true;
@@ -89,7 +91,8 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
   // escalation cycle that would fight the classification over the
   // engine.
   useEffect(() => {
-    setClassifierModalOpenFlag(open);
+    if (!open) return;
+    setClassifierModalOpenFlag(true);
     return () => setClassifierModalOpenFlag(false);
   }, [open ]);
 
@@ -104,8 +107,8 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
     let cancelled = false;
     (async () => {
       try {
-        const st = await invoke<SupervisorStatusResponse>("get_supervisor_status");
-        let strategyName: string | null = st.supervisor.active_strategy ?? null;
+        const st = await liveStatus();
+        let strategyName: string | null = st.active_strategy ?? null;
         if (strategyName) {
           try {
             const list = await invoke<{ id: string; name: string }[]>("list_strategies");
@@ -116,9 +119,10 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
           }
         }
         if (cancelled || !mountedRef.current) return;
+        confirmedRun.current = st;
         setEngine({
-          running: st.supervisor.state === "running",
-          customArgs: st.supervisor.active_custom_args === true,
+          running: st.state === "running",
+          customArgs: st.active_custom_args,
           strategyName,
         });
         setPhase("confirm");
@@ -170,6 +174,7 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
       const d = await invoke<Diagnosis>("classify_target", {
         target: request.target,
         targetName: request.targetName,
+        expected: confirmedRun.current,
       });
       if (!mountedRef.current) return;
       setDiagnosis(d);
@@ -183,7 +188,9 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
         onClose();
         return;
       }
-      if (msg.includes("CLASSIFIER_BUSY")) {
+      if (msg === 'ENGINE_CHANGED') {
+        setErrorText(t.diagnostics.autoTuneBusy);
+      } else if (msg.includes("CLASSIFIER_BUSY")) {
         setErrorText(t.classifier.busyNote);
       } else {
         setErrorText(msg);
@@ -241,7 +248,8 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
 
   return createPortal(
     <div className="fixed inset-0 z-50 flex bg-overlay backdrop-blur-md p-4 overflow-y-auto no-scrollbar modal-backdrop-enter">
-      <div className="m-auto w-full max-w-lg rounded-card border border-line bg-card p-5 shadow-2xl modal-panel-enter">
+      <div role="dialog" aria-modal="true" aria-label={t.classifier.modalTitle}
+        className="m-auto w-full max-w-lg rounded-card border border-line bg-card p-5 shadow-2xl modal-panel-enter">
         <div className="flex items-center justify-between pb-3 border-b border-raise">
           <div className="flex items-center gap-2">
             <HelpCircle className="h-5 w-5 text-accent" />
@@ -249,6 +257,7 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
           </div>
           <button
             type="button"
+            aria-label={t.speedtest.closeBtn}
             onClick={busy ? handleCancelRun : onClose}
             className="rounded-control p-1 text-ink4 hover:text-ink hover:bg-raise transition-colors cursor-pointer"
           >
@@ -340,6 +349,7 @@ export const ClassifierModal: React.FC<ClassifierModalProps> = ({
             <details className="mt-3 rounded-panel border border-raise bg-cardin/40 p-3">
               <summary className="cursor-pointer text-[11px] font-semibold text-ink3">{t.classifier.detailsTitle}</summary>
               <dl className="mt-2 space-y-1 font-mono text-[11px] text-ink4 break-all">
+                <div>target: {diagnosis.target}</div>
                 <div>class: {diagnosis.class}</div>
                 <div>context: {diagnosis.context}</div>
                 <div>ctrl_alive: {String(diagnosis.details.ctrl_alive)}</div>

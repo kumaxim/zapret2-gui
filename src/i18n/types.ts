@@ -1,6 +1,13 @@
 export type Language = "ru" | "en" | "uk";
 
 export interface Translations {
+  network: {
+    title: string; description: string; connection: string; unknown: string;
+    wifi: string; wired: string; cellular: string; costUnknown: string; metered: string; unrestricted: string;
+    economy: string; auto: string; on: string; off: string; active: string; inactive: string; economyHint: string;
+    label: string; labelPlaceholder: string; save: string; forget: string; remembered: string; noStrategy: string;
+    privacy: string; error: string; changed: string; verified: string; retry: string; watchdogPaused: string;
+  };
   header: {
     title: string;
     version: string;
@@ -20,10 +27,16 @@ export interface Translations {
     autostartOffTitle: string;
     autostartSuccessEnabled: string;
     autostartSuccessDisabled: string;
+    autostartOtherAccount: string;
+    autostartUnverified: string;
+    autostartPrompt: string;
+    autostartMissing: string;
+    autostartRetry: string;
     langRu: string;
     langEn: string;
     langUk: string;
     changeLanguage: string;
+    dragHint: string;
     minimizeTitle: string;
     maximizeTitle: string;
     closeTitle: string;
@@ -81,7 +94,6 @@ export interface Translations {
   /** Redesign stage 4: the unified "Ускорение и DNS" tab. */
   dnsTab: {
     customAndSplit: string;
-    bridgeSettings: string;
     showAll: string;
     blockedShort: string;
   };
@@ -164,6 +176,8 @@ export interface Translations {
     /** Simple view: one-line pointer above the strategy rows. */
     simpleHint: string;
     goalTitle: string;
+    findPreset: string;
+    clearSearch: string;
     goalSubtitle: string;
     goalYoutube: string;
     goalYoutubeDesc: string;
@@ -257,11 +271,10 @@ export interface Translations {
     customPingTesting: string;
     customPingResultTitle: string;
     dnsLatency: string;
-    tcpLatency: string;
     httpStatus: string;
     ipAddress: string;
     latency: string;
-    packetLoss: string;
+    ms: string;
     operational: string;
     degraded: string;
     blocked: string;
@@ -276,12 +289,21 @@ export interface Translations {
     autoTuneScreening: string;
     autoTuneFinal: string;
     autoTuneFastMode: string;
+    autoTuneGoalLabel: string;
+    autoTuneGoalYoutube: string;
+    autoTuneGoalDiscord: string;
+    autoTuneGoalAll: string;
+    autoTuneScope: string;
+    autoTunePartial: string;
     autoTuneCancel: string;
     autoTuneWinner: string;
     autoTuneEngineFailed: string;
-    autoTuneNoWinner: string;
+    autoTuneEmpty: string;
+    autoTuneUnmeasured: string;
     autoTuneApplyBest: string;
     autoTuneBusy: string;
+    autoTuneCustom: string;
+    autoTuneRestoreFailed: string;
   };
   classifier: {
     /** Diagnostics banner + card. */
@@ -340,6 +362,7 @@ export interface Translations {
     lines: string;
     searchPlaceholder: string;
     allLevels: string;
+    telegramFilter: string;
     autoScroll: string;
     clear: string;
     empty: string;
@@ -441,7 +464,6 @@ export interface Translations {
     applyBtn: string;
     applying: string;
     activeBadge: string;
-    dohBadge: string;
     successApplied: string;
     closeBtn: string;
     scopeLabel: string;
@@ -478,6 +500,13 @@ export interface Translations {
     customAddBtn: string;
     customDeleteTitle: string;
   };
+  resolver: {
+    title: string; hint: string; protocol: string; server: string; port: string; domain: string;
+    bootstrap: string; compare: string; run: string; pending: string; system: string;
+    save: string; saved: string; storage: string; demo: string; available: string; testOnly: string;
+    errors: Record<'invalid' | 'timeout' | 'dns' | 'tls' | 'http' | 'network' | 'resolve' | 'nxdomain' |
+      'nodata' | 'truncated' | 'refused' | 'servfail', string>;
+  };
   smartHosts: {
     title: string;
     subtitle: string;
@@ -499,6 +528,10 @@ export interface Translations {
     successRefreshed: string;
     howItWorks: string;
     backupNote: string;
+    sourceDownloadFailed: string;
+    partialRefresh: string;
+    chooseSource: string;
+    refreshSuperseded: string;
     sourcesSavedHint: string;
   };
   youtubeThrottle: {
@@ -524,6 +557,25 @@ export interface Translations {
     applyErrorLabel: string;
     dohNote: string;
     mappingLabel: string;
+  };
+  youtubeAssets: {
+    title: string;
+    description: string;
+    laneLabel: string;
+    laneDesc: string;
+    needSmartHosts: string;
+    checkBtn: string;
+    checking: string;
+    summaryAlive: string;
+    summaryHealed: string;
+    summaryDead: string;
+    allGoodText: string;
+    healedText: string;
+    deadText: string;
+    appliedNote: string;
+    laneOffNote: string;
+    applyErrorLabel: string;
+    dohNote: string;
   };
   speedtest: {
     title: string;
@@ -597,6 +649,32 @@ export interface Translations {
     expertOff: string;
     expertOffHint: string;
   };
+  theme: {
+    title: string;
+    desc: string;
+    pick: string;
+    dawn: string;
+    dawnDesc: string;
+    dusk: string;
+    duskDesc: string;
+    aurora: string;
+    auroraDesc: string;
+    ocean: string;
+    oceanDesc: string;
+    sakura: string;
+    sakuraDesc: string;
+    graphite: string;
+    graphiteDesc: string;
+    mist: string;
+    mistDesc: string;
+    daylight: string;
+    daylightDesc: string;
+    statusOn: string;
+    statusOff: string;
+    statusBusy: string;
+    uptime: string;
+    dismiss: string;
+  };
   settingsTab: {
     systemSection: string;
     autostartDesc: string;
@@ -655,6 +733,7 @@ export interface Translations {
     quicTcpBtnDisable: string;
     quicTcpFlowsealNote: string;
     accentTitle: string;
+    designPreview: string;
     accentDesc: string;
     accentCustom: string;
     accentSunrise: string;
@@ -718,6 +797,7 @@ export interface Translations {
     installing: string;
     engineStopNote: string;
     downloadFailed: string;
+    networkFailed: string;
     hashMismatch: string;
     installFailed: string;
     engineRunning: string;
@@ -753,6 +833,28 @@ export interface Translations {
     dnsTitle: string;
     settingsTitle: string;
   };
+  support: {
+    title: string;
+    description: string;
+    rubles: string;
+    crypto: string;
+    free: string;
+    payMethods: string;
+    paymentHint: string;
+    openCloudTips: string;
+    openFailed: string;
+    star: string;
+    report: string;
+    idea: string;
+    network: string;
+    minimum: string;
+    addressChanged: string;
+    hint: string;
+    copy: string;
+    copied: string;
+    manual: string;
+    close: string;
+  };
   sidebar: {
     active: string;
     inactive: string;
@@ -765,6 +867,46 @@ export interface Translations {
     modeStrict: string;
     modeGame: string;
 
+  };
+  warp: Record<'description' | 'missing' | 'install' | 'connect' | 'disconnect' | 'pending' | 'disconnected' | 'connected' | 'dnsonly' | 'unverified' | 'unknown', string>;
+  expert: {
+    categories: string;
+    system: string;
+    updates: string;
+    appearance: string;
+    apps: string;
+    customize: string;
+    blocks: string;
+    compact: string;
+    up: string;
+    down: string;
+    reset: string;
+    shortcuts: string;
+    engine: string;
+    watchdog: string;
+    noData: string;
+    charts: string;
+    grid: string;
+    rows: string;
+    storageError: string;
+  };
+  feedback: {
+    youtube: string;
+    discord: string;
+    discord_voice: string;
+    telegram: string;
+    twitter: string;
+    cloudflare: string;
+    title: string;
+    outcome: string;
+    unchecked: string;
+    passed: string;
+    partial: string;
+    failed: string;
+    restarted: string;
+    copy: string;
+    manual: string;
+    privacy: string;
   };
   dashboard: {
     active: string;
@@ -785,6 +927,7 @@ export interface Translations {
     windivertInUseTitle: string;
     windivertInUseBody: string;
     windivertDriverTitle: string;
+    windivertOpenFailed: string;
     windivertDriverFixedTitle: string;
     windivertDriverBody: string;
     windivertDriverRepair: string;
@@ -812,6 +955,7 @@ export interface Translations {
     svcWorks: string;
     svcSlow: string;
     svcDown: string;
+    svcUnexpected: string;
     svcChecking: string;
     strategyLabel: string;
     changeStrategy: string;
@@ -835,6 +979,8 @@ export interface Translations {
     running: string;
     stopped: string;
     error: string;
+    degraded: string;
+    recentRejections: string;
     uptime: string;
     uptimeH: string;
     uptimeM: string;
@@ -856,6 +1002,15 @@ export interface Translations {
     saveSettings: string;
     settingsSaved: string;
     mustStopFirst: string;
+    workersHint: string;
+    media: string;
+    inherit: string;
+    workerFirst: string;
+    badWorkers: string;
+    statusUnavailable: string;
+    retryStatus: string;
+    saveRoutes: string;
+    routesSaved: string;
     modeLabel: string;
     modeAuto: string;
     modeAutoDesc: string;

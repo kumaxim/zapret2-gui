@@ -18,6 +18,7 @@
 //! there is nothing to download anymore.
 
 use std::collections::VecDeque;
+use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -27,6 +28,7 @@ use rand::RngCore;
 use crate::engine::events::{EventSink, SinkSlot};
 
 use crate::engine::supervisor::{Supervisor, SupervisorState};
+use tg_ws_proxy_rs::check::BridgeProbeResult;
 
 /// Loopback bind address — the default. The bridge never listens on more
 /// than the user explicitly allows.
@@ -35,6 +37,111 @@ pub const TGWS_DEFAULT_HOST: &str = "127.0.0.1";
 pub const TGWS_LAN_HOST: &str = "0.0.0.0";
 /// Default MTProto listen port (Telegram clients default to 1443 for proxies).
 pub const TGWS_DEFAULT_PORT: u16 = 1443;
+
+/// Direct-WebSocket targets for Telegram DC 2 and DC 4.
+///
+/// The bridge's own built-in default (`DEFAULT_DC_IP_TARGETS` in the vendored
+/// crate) is only applied when *neither* `--cf-domain` nor `--default-domains`
+/// is set (`config.rs`: `if self.dc_ip.is_empty() && self.cf_domains.is_empty()
+/// && !self.default_domains`). Our `auto` and `cfproxy` modes always pass
+/// `--default-domains`, so that default never fires and the direct-WS tier is
+/// skipped for every DC: the ladder starts at `not in --dc-ip config`, walks
+/// the Cloudflare domains, and ends on raw TCP to `149.154.167.51`/`.91`.
+///
+/// On networks where the CF domain list is DNS-poisoned or its edges are
+/// blocked, that leaves the bridge with no working egress at all - the user
+/// sees a proxy that accepts the client handshake and then never loads
+/// anything. Passing the targets explicitly restores the direct-WS tier
+/// regardless of the CF flags.
+pub const TGWS_DC_IP_TARGETS: &[(&str, &str)] =
+    &[("2", "149.154.167.220"), ("4", "149.154.167.220")];
+
+/// Cloudflare edge IPs for the CF-proxy tier, pinned via `--cf-ip`.
+///
+/// On poisoned-DNS networks the `kws{N}.<cf-domain>` names resolve to
+/// addresses that accept TCP but never complete the TLS handshake, so the
+/// CF tier fails for every domain in the list even though Cloudflare itself
+/// is reachable. `--cf-ip` makes those tiers dial a known edge directly while
+/// keeping the real SNI/Host, so Cloudflare still routes to the right zone.
+///
+/// These are Cloudflare anycast edges, not zone-specific: any of them serves
+/// any zone. They are a static fallback by design (there is no probe here),
+/// so if one is blocked in the future it can be swapped for another edge.
+pub const TGWS_CF_EDGE_IPS: &[&str] = &["104.16.0.1", "104.17.0.1", "162.159.140.1"];
+
+/// `tracing` target prefix of the vendored bridge crate.
+///
+/// Used to keep its DEBUG lines while every other crate is held at INFO:
+/// the stale-secret detection reads the bridge's `handshake ok` and
+/// `bad handshake` events, which the vendor emits at DEBUG.
+const VENDOR_LOG_TARGET: &str = "tg_ws_proxy_rs";
+
+/// Level filter for the bridge's `tracing` subscriber.
+///
+/// The subscriber used to have no filter at all, so every crate in the process
+/// pushed its TRACE/DEBUG chatter into our log. The measured cost was
+/// `hyper-util`'s connection-pool lifecycle - `Http::connect;` (a TRACE line),
+/// `connecting to`, `waiting for connection to be ready`, `connection is
+/// ready`, `http1 handshake complete`, `put; add idle connection`, `reuse idle
+/// connection`, `take? ... expiration` - at 3507 `Http::connect` and 5507 pool
+/// lines against 385 real bridge events. That alone rotated the 5 MB log out of
+/// its own history.
+///
+/// So: default everything to INFO, then re-enable DEBUG for the vendored crate
+/// only. Its `handshake ok:` and `bad handshake (wrong secret or reserved
+/// prefix)` lines are emitted at DEBUG and the stale-secret detection in
+/// `BridgeLogLayer::on_event` is built on exactly those two. Filtering by
+/// target rather than by level keeps that detection working while dropping the
+/// dependency noise. `Targets` also reports DEBUG as its max-level hint, so
+/// TRACE callsites stay disabled in the hot path.
+fn bridge_log_filter() -> tracing_subscriber::filter::Targets {
+    use tracing_subscriber::filter::{LevelFilter, Targets};
+    Targets::new()
+        .with_default(LevelFilter::INFO)
+        .with_target(VENDOR_LOG_TARGET, LevelFilter::DEBUG)
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MediaRoute {
+    #[default]
+    Inherit,
+    Direct,
+    Worker,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize, serde::Deserialize)]
+#[serde(default)]
+pub struct TelegramRoutes {
+    pub workers: Vec<String>,
+    pub media: MediaRoute,
+}
+
+impl TelegramRoutes {
+    fn normalized(&self) -> Result<Self, TgProxyError> {
+        let mut workers = Vec::<String>::new();
+        for input in &self.workers {
+            let raw = input.trim().to_ascii_lowercase();
+            let host = raw.strip_prefix("https://").unwrap_or(&raw).trim_end_matches('/');
+            if host.len() > 253 || !host.contains('.')
+                || !host.rsplit('.').next().unwrap_or_default().bytes().any(|b| b.is_ascii_alphabetic())
+                || host.split('.').any(|label| label.is_empty() || label.len() > 63
+                    || label.starts_with('-') || label.ends_with('-')
+                    || !label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
+            {
+                return Err(TgProxyError::BadWorkers);
+            }
+            if !workers.iter().any(|w| w == host) {
+                if workers.len() == 8 { return Err(TgProxyError::BadWorkers); }
+                workers.push(host.to_owned());
+            }
+        }
+        if self.media == MediaRoute::Worker && workers.is_empty() {
+            return Err(TgProxyError::BadWorkers);
+        }
+        Ok(Self { workers, media: self.media })
+    }
+}
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,8 +163,14 @@ pub struct TgProxyStatus {
     pub tg_link: String,
     pub uptime_secs: u64,
     pub last_error: Option<String>,
+    /// Active health-check failure while the bridge process is still running.
+    #[serde(default)]
+    pub degraded_reason: Option<String>,
     /// Connection mode: "auto", "cfproxy" or "direct".
     pub mode: String,
+    /// None indicates an older service without route editing support.
+    #[serde(default)]
+    pub routes: Option<TelegramRoutes>,
     /// Whether LAN access is enabled (bridge bound to 0.0.0.0).
     pub lan_enabled: bool,
     /// This machine's LAN IPv4 address (for the phone QR code); None when
@@ -108,6 +221,8 @@ pub enum TgProxyError {
     BadSecret,
     #[error("unknown connection mode: {0} (expected auto, cfproxy or direct)")]
     BadMode(String),
+    #[error("invalid Worker domains (up to 8 hostnames, no paths or ports)")]
+    BadWorkers,
     #[error("stop the bridge before changing its config")]
     ConfigLocked,
     #[error("settings: {0}")]
@@ -171,6 +286,8 @@ const CF_TIMEOUT_WINDOW: Duration = Duration::from_secs(60);
 /// connected, so it clears both warnings; a bridge restart re-arms the
 /// counter from zero.
 struct BridgeHealth {
+    /// The single in-flight check shared by the timer and the test button.
+    probe_peer: Mutex<Option<SocketAddr>>,
     /// Timestamps of bad handshakes inside the current window.
     bad_times: Mutex<VecDeque<Instant>>,
     /// Threshold reached in the current window.
@@ -200,9 +317,24 @@ struct BridgeHealth {
     last_unreachable_summary: RwLock<Option<Instant>>,
 }
 
+struct ProbePeer<'a> {
+    health: &'a BridgeHealth,
+    peer: SocketAddr,
+}
+
+impl Drop for ProbePeer<'_> {
+    fn drop(&mut self) {
+        let mut current = self.health.probe_peer.lock();
+        if *current == Some(self.peer) {
+            *current = None;
+        }
+    }
+}
+
 impl BridgeHealth {
     fn new() -> Self {
         Self {
+            probe_peer: Mutex::new(None),
             bad_times: Mutex::new(VecDeque::new()),
             stale: RwLock::new(false),
             rotated: RwLock::new(false),
@@ -213,6 +345,21 @@ impl BridgeHealth {
             unreachable_trip_count: RwLock::new(0),
             last_unreachable_summary: RwLock::new(None),
         }
+    }
+
+    fn register_probe(&self, peer: SocketAddr) -> ProbePeer<'_> {
+        *self.probe_peer.lock() = Some(peer);
+        ProbePeer { health: self, peer }
+    }
+
+    // Both inbound log messages start with the accepted peer in brackets.
+    // A probe uses the current settings even if the real client still has
+    // an old link. Only a client can confirm that the link is up to date.
+    fn is_probe_handshake(&self, text: &str) -> bool {
+        let Some(peer) = *self.probe_peer.lock() else { return false };
+        text.strip_prefix('[')
+            .and_then(|line| line.split_once("] "))
+            .and_then(|(addr, _)| addr.parse::<SocketAddr>().ok()) == Some(peer)
     }
 
     /// Records one bad handshake. Returns (became_stale, count_in_window).
@@ -272,14 +419,17 @@ impl BridgeHealth {
         was
     }
 
-    /// Records one good handshake. Returns true when a live warning
-    /// (stale pattern or unresolved rotation) was cleared by it.
-    fn record_good_handshake(&self) -> bool {
+    /// Only a real client can clear a stale link or rotation warning.
+    fn record_good_handshake(&self, text: &str) -> bool {
+        if self.is_probe_handshake(text) {
+            return false;
+        }
         // An inbound handshake proves the client uses the current
         // secret; it does NOT prove Telegram is reachable (the client
         // reconnects to the bridge even while every transport is dead),
         // so it must not clear the unreachable state.
-        self.bad_times.lock().clear();
+        let mut times = self.bad_times.lock();
+        times.clear();
         let was_stale = *self.stale.read();
         let was_rotated = *self.rotated.read();
         if was_stale || was_rotated {
@@ -332,7 +482,7 @@ impl BridgeHealth {
 /// transitions reach the log (one line each). Good-handshake lines are kept:
 /// they are infrequent and are the evidence that the bridge itself is fine.
 struct BridgeLogLayer {
-    supervisor: Arc<Supervisor>,
+    supervisor: std::sync::Weak<Supervisor>,
     redact: Arc<RwLock<String>>,
     health: Arc<BridgeHealth>,
 }
@@ -363,6 +513,7 @@ where
         event: &tracing::Event<'_>,
         _ctx: tracing_subscriber::layer::Context<'_, S>,
     ) {
+        let Some(supervisor) = self.supervisor.upgrade() else { return };
         let mut visitor = MsgVisitor {
             message: String::new(),
         };
@@ -395,7 +546,7 @@ where
             && (text.contains("CF WS") || text.contains("CF Worker") || text.starts_with("WS DC"))
         {
             if let Some(count) = self.health.record_cf_timeout() {
-                self.supervisor.log(
+                supervisor.log(
                     "warn",
                     &format!(
                         "[tg-bridge] Telegram-транспорты не отвечают: {count} таймаутов за минуту. Telegram сейчас недостижим, мост продолжит попытки."
@@ -407,9 +558,12 @@ where
         if text.contains("bad handshake")
             && (text.contains("wrong secret") || text.contains("reserved prefix"))
         {
+            if self.health.is_probe_handshake(text) {
+                return;
+            }
             let (became_stale, count) = self.health.record_bad_handshake();
             if became_stale {
-                self.supervisor.log(
+                supervisor.log(
                     "warn",
                     &format!(
                         "[tg-bridge] Похоже, Telegram стучится со старым секретом: {count} неудачных подключений за 60 секунд. Обновите ссылку в Telegram."
@@ -421,7 +575,7 @@ where
         let mut warning_cleared = false;
         let mut unreachable_cleared = false;
         if visitor.message.contains("handshake ok:") {
-            warning_cleared = self.health.record_good_handshake();
+            warning_cleared = self.health.record_good_handshake(text);
         }
         // Only a connected upstream (or a successful probe) proves the
         // transports answer again.
@@ -442,18 +596,64 @@ where
             tracing::Level::WARN => "warn",
             _ => "info",
         };
-        self.supervisor.log(level, &format!("[tg-bridge] {msg}"));
+        supervisor.log(level, &format!("[tg-bridge] {msg}"));
         if warning_cleared {
-            self.supervisor.log(
+            supervisor.log(
                 "info",
                 "[tg-bridge] Подключение с актуальным секретом: предупреждение о старой ссылке снято",
             );
         }
         if unreachable_cleared {
-            self.supervisor.log(
+            supervisor.log(
                 "info",
                 "[tg-bridge] Telegram снова отвечает: предупреждение о недостижимости снято",
             );
+        }
+    }
+}
+
+/// Manual and scheduled checks share only an in-flight measurement. Ending
+/// a bridge run wakes the waiters and detaches that run's measurement.
+#[derive(Default)]
+struct BridgeChecks {
+    pending: Mutex<std::sync::Weak<tokio::sync::OnceCell<BridgeProbeResult>>>,
+    cancelled: tokio::sync::Notify,
+}
+
+struct BridgeCheck<'a> {
+    result: Arc<tokio::sync::OnceCell<BridgeProbeResult>>,
+    cancelled: tokio::sync::futures::Notified<'a>,
+}
+
+impl BridgeChecks {
+    fn cancel(&self) {
+        let mut pending = self.pending.lock();
+        *pending = std::sync::Weak::new();
+        self.cancelled.notify_waiters();
+    }
+
+    // Register synchronously while the caller still holds the running-state
+    // read lock. notify_waiters also reaches an unpolled Notified future.
+    fn begin(&self) -> BridgeCheck<'_> {
+        let mut pending = self.pending.lock();
+        let result = pending.upgrade().unwrap_or_else(|| {
+            let cell = Arc::new(tokio::sync::OnceCell::new());
+            *pending = Arc::downgrade(&cell);
+            cell
+        });
+        BridgeCheck { result, cancelled: self.cancelled.notified() }
+    }
+}
+
+impl BridgeCheck<'_> {
+    async fn measure(
+        self,
+        probe: impl std::future::Future<Output = BridgeProbeResult>,
+    ) -> Result<BridgeProbeResult, TgProxyError> {
+        tokio::select! {
+            biased;
+            _ = self.cancelled => Err(TgProxyError::Bridge("проверка отменена".into())),
+            result = self.result.get_or_init(|| probe) => Ok(result.clone()),
         }
     }
 }
@@ -469,9 +669,12 @@ pub struct TgProxyManager {
     state: Arc<RwLock<SupervisorState>>,
     start_time: Arc<RwLock<Option<Instant>>>,
     last_error: Arc<RwLock<Option<String>>>,
+    degraded_reason: Arc<RwLock<Option<String>>>,
     /// Latest `tg://proxy?...` link reported by the bridge on bind.
     tg_link: Arc<RwLock<String>>,
     bridge_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    health_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
+    checks: BridgeChecks,
     shutdown_tx: Arc<Mutex<Option<tokio::sync::oneshot::Sender<()>>>>,
     /// Current MTProto secret, mirrored for log redaction (see BridgeLogLayer).
     log_redact: Arc<RwLock<String>>,
@@ -490,8 +693,11 @@ impl TgProxyManager {
             state: Arc::new(RwLock::new(SupervisorState::Stopped)),
             start_time: Arc::new(RwLock::new(None)),
             last_error: Arc::new(RwLock::new(None)),
+            degraded_reason: Arc::new(RwLock::new(None)),
             tg_link: Arc::new(RwLock::new(String::new())),
             bridge_task: Arc::new(Mutex::new(None)),
+            health_task: Arc::new(Mutex::new(None)),
+            checks: BridgeChecks::default(),
             shutdown_tx: Arc::new(Mutex::new(None)),
             log_redact: Arc::new(RwLock::new(String::new())),
             health: Arc::new(BridgeHealth::new()),
@@ -655,11 +861,7 @@ impl TgProxyManager {
         }
     }
 
-    /// Builds the bridge configuration through the library's own CLI parser,
-    /// so all of its defaults (timeouts, pool sizes, fallbacks) stay exactly
-    /// as the upstream project ships them — we only override what the user
-    /// controls: port, bind host, secret, connection mode, and the IP
-    /// advertised in the tg:// link.
+    /// Keep upstream pool settings and tune connect timeouts in fallback modes.
     ///
     /// The mode pins the upstream tier order: "auto" leaves the library's
     /// default ladder alone (CF-proxy → TCP fallback; the direct WS tier is
@@ -672,6 +874,7 @@ impl TgProxyManager {
         secret: &str,
         mode: &str,
         link_ip: &str,
+        routes: &TelegramRoutes,
     ) -> Result<tg_ws_proxy_rs::config::Config, TgProxyError> {
         // M1 hardening: the library declares `env = "TG_..."` on ~40 options.
         // try_parse_from would silently inherit them from our process
@@ -700,19 +903,37 @@ impl TgProxyManager {
             "--link-ip".to_string(),
             link_ip.to_string(),
         ];
-        // Pin the tier order for non-default modes. Media connections keep
-        // the default ladder (pinning media too aggressively breaks calls).
+        // Without a dedicated media preference the library inherits the main route.
         //
         // --default-domains enables the cfproxy tier via the community CF
         // domain list. Without it the cfproxy tier is silently skipped in
         // auto mode (leaving only DPI-blocked direct TCP), and in cfproxy
         // mode the bridge refuses to start at all (pinned to an unconfigured
         // tier). "direct" intentionally skips Cloudflare entirely.
-        match normalize_mode(mode) {
+        //
+        // --dc-ip is passed unconditionally: `--default-domains` suppresses
+        // the crate's own built-in DC targets (see TGWS_DC_IP_TARGETS), and
+        // without them the direct-WebSocket tier is skipped for every DC.
+        for (dc, ip) in TGWS_DC_IP_TARGETS {
+            args.push("--dc-ip".to_string());
+            args.push(format!("{dc}:{ip}"));
+        }
+        let mode = normalize_mode(mode);
+        let routes = if mode == "direct" { TelegramRoutes::default() } else { routes.normalized()? };
+        if !routes.workers.is_empty() {
+            args.extend(["--cf-worker-domain".into(), routes.workers.join(",")]);
+        }
+        match routes.media {
+            MediaRoute::Inherit => {}
+            MediaRoute::Direct => args.extend(["--pinned-media-upstream".into(), "ws,tcp".into()]),
+            MediaRoute::Worker => args.extend(["--pinned-media-upstream".into(), "cfworker,ws,tcp".into()]),
+        }
+        match mode {
             "cfproxy" => {
                 args.push("--default-domains".to_string());
                 args.push("--pinned-upstream".to_string());
-                args.push("cfproxy,ws,tcp".to_string());
+                let order = if routes.workers.is_empty() { "cfproxy,ws,tcp" } else { "cfworker,cfproxy,ws,tcp" };
+                args.push(order.to_string());
             }
             "direct" => {
                 args.push("--pinned-upstream".to_string());
@@ -722,12 +943,28 @@ impl TgProxyManager {
                 args.push("--default-domains".to_string());
             }
         }
+        // Pin Cloudflare edges only for the modes that actually use the CF
+        // tier: "direct" skips it, so the flag would be dead weight there.
+        if mode != "direct" {
+            args.push("--cf-ip".to_string());
+            args.push(TGWS_CF_EDGE_IPS.join(","));
+            // Leave time for a fallback inside the 15s bridge health check.
+            // Keep direct-only connections on the upstream timeout budget.
+            args.extend(["--ws-connect-timeout", "4", "--cf-connect-timeout", "5"]
+                .into_iter().map(String::from));
+        }
         tg_ws_proxy_rs::config::Config::try_parse_from(args)
+            // `try_parse_from` only parses; every value that can be defaulted
+            // after parsing lives in `with_defaults` (DC targets, secret
+            // normalization, Worker-domain normalization, `--cf-priority`
+            // expansion). The binary and `try_from_cli_line` both apply it —
+            // skipping it here left the bridge with no DC targets at all.
+            .map(|config| config.with_defaults())
             .map_err(|e| TgProxyError::Bridge(format!("invalid bridge config: {e}")))
     }
 
     pub fn get_status(&self) -> TgProxyStatus {
-        let settings = crate::platform::settings::load_settings();
+        let settings = crate::platform::settings::settings_snapshot();
         let port = Self::normalize_port(settings.tgproxy_port);
         let secret = settings.tgproxy_secret.clone();
         let uptime_secs = self
@@ -739,7 +976,8 @@ impl TgProxyManager {
         // The fallback link must advertise a connectable address, not the
         // bind host: with LAN on, bind_host is 0.0.0.0, which no client can
         // dial. Same rule as the bridge's --link-ip (see link_ip_for).
-        let link_host = Self::link_ip_for(lan_enabled, Self::detect_lan_ip());
+        let lan_ip = if lan_enabled { Self::detect_lan_ip() } else { None };
+        let link_host = Self::link_ip_for(lan_enabled, lan_ip.clone());
         // The secret as Telegram sees it: the library prefixes the raw
         // key with `dd` in the canonical link, so the fallback link
         // must carry the same value or the two links disagree.
@@ -787,13 +1025,11 @@ impl TgProxyManager {
             tg_link,
             uptime_secs,
             last_error: self.last_error.read().clone(),
+            degraded_reason: self.degraded_reason.read().clone(),
             mode: normalize_mode(&settings.tgproxy_mode).to_string(),
+            routes: Some(settings.tgproxy_routes.clone()),
             lan_enabled,
-            lan_ip: if lan_enabled {
-                Self::detect_lan_ip()
-            } else {
-                None
-            },
+            lan_ip,
             stale_secret_detected,
             secret_rotated,
             telegram_unreachable,
@@ -814,10 +1050,16 @@ impl TgProxyManager {
                 return Err(TgProxyError::AlreadyRunning);
             }
         }
+        let previous_check = self.health_task.lock().take();
+        if let Some(old_task) = previous_check {
+            old_task.abort();
+            let _ = old_task.await;
+        }
+        *self.degraded_reason.write() = None;
 
         // Ensure a valid secret exists (persisted via settings; DPAPI at rest
         // is handled transparently by the settings layer).
-        let settings = crate::platform::settings::load_settings();
+        let settings = crate::platform::settings::settings_snapshot();
         let mut secret = settings.tgproxy_secret.clone();
         // A fresh counting run: handshakes from a previous run must not
         // combine with the new one. Rotation deliberately survives restarts.
@@ -877,8 +1119,10 @@ impl TgProxyManager {
 
         // M2: a config error must never leave us stuck in `Starting` with no
         // task running — build it before touching the state machine.
-        let link_ip = Self::link_ip_for(settings.tgproxy_lan, Self::detect_lan_ip());
-        let config = Self::bridge_config(host, port, &secret, &settings.tgproxy_mode, &link_ip)?;
+        let link_ip = Self::link_ip_for(settings.tgproxy_lan, if settings.tgproxy_lan {
+            Self::detect_lan_ip()
+        } else { None });
+        let config = Self::bridge_config(host, port, &secret, &settings.tgproxy_mode, &link_ip, &settings.tgproxy_routes)?;
 
         // Clear the old link BEFORE flipping the state: between the two
         // writes get_status could otherwise read Starting + the previous
@@ -945,27 +1189,43 @@ impl TgProxyManager {
             // dead secret after the user changes it. A stop() in flight
             // clears it again; the write is idempotent.
             *tg_link.write() = String::new();
-            match result {
-                Ok(()) => {
-                    let mut st = state.write();
-                    if *st == SupervisorState::Starting || *st == SupervisorState::Running {
-                        *st = SupervisorState::Stopped;
-                    }
-                }
+            let ended = match result {
+                Ok(()) => SupervisorState::Stopped,
                 Err(e) => {
                     let msg = this.redact_secret(&format!("{e}"));
                     supervisor.log("error", &format!("[tg-bridge] Мост завершён с ошибкой: {msg}"));
                     *last_error.write() = Some(msg);
-                    let mut st = state.write();
-                    if *st != SupervisorState::Stopping && *st != SupervisorState::Stopped {
-                        *st = SupervisorState::Error;
-                        this.emit_state(SupervisorState::Error);
-                    }
+                    SupervisorState::Error
                 }
+            };
+            let mut st = state.write();
+            if matches!(*st, SupervisorState::Starting | SupervisorState::Running) {
+                *st = ended;
+                this.checks.cancel();
+                *this.start_time.write() = None;
+                *this.degraded_reason.write() = None;
+                drop(st);
+                this.emit_state(ended);
             }
         });
 
         *self.bridge_task.lock() = Some(handle);
+
+        let health_manager = self.clone();
+        let health_task = tokio::spawn(async move {
+            let mut interval = 8;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(interval)).await;
+                if *health_manager.state.read() == SupervisorState::Starting {
+                    continue;
+                }
+                if *health_manager.state.read() != SupervisorState::Running {
+                    break;
+                }
+                interval = if health_manager.test_connection_impl(false).await.is_ok() { 60 } else { 20 };
+            }
+        });
+        *self.health_task.lock() = Some(health_task);
 
         // Persist the "enabled" intent so it survives app restarts.
         let _ = crate::platform::settings::update_settings(|s| s.tgproxy_enabled = true);
@@ -996,8 +1256,15 @@ impl TgProxyManager {
             }
         }
         *self.state.write() = SupervisorState::Stopping;
+        self.checks.cancel();
         self.emit_state(SupervisorState::Stopping);
         self.supervisor.log("info", "[tg-bridge] Остановка моста…");
+        let previous_check = self.health_task.lock().take();
+        if let Some(task) = previous_check {
+            task.abort();
+            let _ = task.await;
+        }
+        *self.degraded_reason.write() = None;
 
         // Signal shutdown first, then take the task handle — each guarded by
         // its own short critical section, never across an await point.
@@ -1046,18 +1313,22 @@ impl TgProxyManager {
         use tracing_subscriber::layer::SubscriberExt;
         static INSTALLED: std::sync::Once = std::sync::Once::new();
         INSTALLED.call_once(|| {
-            let warn_supervisor = supervisor.clone();
             let layer = BridgeLogLayer {
-                supervisor,
+                supervisor: Arc::downgrade(&supervisor),
                 redact,
                 health,
             };
-            let subscriber = tracing_subscriber::registry().with(layer);
+            // The filter goes outermost so it also acts as the global
+            // max-level hint: TRACE callsites are registered as `never`
+            // instead of being evaluated on every poll.
+            let subscriber = tracing_subscriber::registry()
+                .with(layer)
+                .with(bridge_log_filter());
             if tracing::subscriber::set_global_default(subscriber).is_err() {
                 // Another subscriber already owns the global default: the
                 // library's diagnostics (handshakes, ladder decisions)
                 // would be silently invisible, so say so in our own log.
-                warn_supervisor.log(
+                supervisor.log(
                     "warn",
                     "[tg-bridge] Не удалось подключить логирование библиотеки: глобальный подписчик tracing уже установлен, события моста не будут видны.",
                 );
@@ -1065,9 +1336,10 @@ impl TgProxyManager {
         });
     }
 
-    fn ensure_config_change_allowed(&self) -> Result<(), TgProxyError> {
+    fn lock_config(&self) -> Result<tokio::sync::MutexGuard<'_, ()>, TgProxyError> {
+        let guard = self.lifecycle.try_lock().map_err(|_| TgProxyError::ConfigLocked)?;
         match *self.state.read() {
-            SupervisorState::Stopped | SupervisorState::Error => Ok(()),
+            SupervisorState::Stopped | SupervisorState::Error => Ok(guard),
             _ => Err(TgProxyError::ConfigLocked),
         }
     }
@@ -1075,7 +1347,7 @@ impl TgProxyManager {
     /// Updates port/secret. Refused while running — the bridge reads config
     /// only at startup, so a silent no-op would be worse than an explicit error.
     pub fn set_config(&self, port: u16, secret: String) -> Result<(), TgProxyError> {
-        self.ensure_config_change_allowed()?;
+        let _guard = self.lock_config()?;
         if port == 0 {
             return Err(TgProxyError::BadPort(port));
         }
@@ -1098,7 +1370,7 @@ impl TgProxyManager {
     /// Updates the connection mode ("auto", "cfproxy", "direct").
     /// Refused while running — the bridge reads the mode only at startup.
     pub fn set_mode(&self, mode: String) -> Result<(), TgProxyError> {
-        self.ensure_config_change_allowed()?;
+        let _guard = self.lock_config()?;
         let mode = validate_mode(&mode)?.to_string();
         crate::platform::settings::update_settings(|settings| {
             settings.tgproxy_mode = mode.clone();
@@ -1107,10 +1379,17 @@ impl TgProxyManager {
         Ok(())
     }
 
+    pub fn set_routes(&self, routes: TelegramRoutes) -> Result<(), TgProxyError> {
+        let _guard = self.lock_config()?;
+        let routes = routes.normalized()?;
+        crate::platform::settings::update_settings(|s| s.tgproxy_routes = routes)
+            .map_err(TgProxyError::Settings)
+    }
+
     /// Toggles LAN access (bind to 0.0.0.0 so phones on the local network
     /// can use the bridge). Refused while running.
     pub fn set_lan(&self, enabled: bool) -> Result<(), TgProxyError> {
-        self.ensure_config_change_allowed()?;
+        let _guard = self.lock_config()?;
         crate::platform::settings::update_settings(|settings| {
             settings.tgproxy_lan = enabled;
         })
@@ -1126,12 +1405,23 @@ impl TgProxyManager {
     /// Returns the DC round-trip time, or a human-readable failure naming
     /// the broken step.
     pub async fn test_connection(&self) -> Result<std::time::Duration, TgProxyError> {
-        if *self.state.read() != SupervisorState::Running {
-            return Err(TgProxyError::Bridge(
-                "мост не запущен — сначала включите его".to_string(),
-            ));
-        }
-        let settings = crate::platform::settings::load_settings();
+        self.test_connection_impl(true).await
+    }
+
+    async fn test_connection_impl(
+        &self,
+        log_result: bool,
+    ) -> Result<std::time::Duration, TgProxyError> {
+        let (started, check) = {
+            let state = self.state.read();
+            if *state != SupervisorState::Running {
+                return Err(TgProxyError::Bridge(
+                    "мост не запущен — сначала включите его".to_string(),
+                ));
+            }
+            (*self.start_time.read(), self.checks.begin())
+        };
+        let settings = crate::platform::settings::settings_snapshot();
         let port = Self::normalize_port(settings.tgproxy_port);
         let secret = settings.tgproxy_secret.clone();
         if !Self::is_valid_secret(&secret) {
@@ -1147,38 +1437,46 @@ impl TgProxyManager {
             .map_err(|e| TgProxyError::Bridge(format!("bad listener address: {e}")))?;
         // DC 2: a representative data centre, same as the library's own
         // --check-listener probe. dc_idx 0 is not a documented "pick for me".
-        match tg_ws_proxy_rs::check::probe_bridge_listener(
+        let result = check.measure(tg_ws_proxy_rs::check::probe_bridge_listener_observed(
             addr,
             &raw,
             2,
             std::time::Duration::from_secs(15),
-        )
-        .await
-        {
-            tg_ws_proxy_rs::check::BridgeProbeResult::Ok(rtt) => {
+            |peer| self.health.register_probe(peer),
+        )).await?;
+        // A stop may have won the race with the last byte of the reply.
+        let state = self.state.read();
+        if *state != SupervisorState::Running || *self.start_time.read() != started {
+            return Err(TgProxyError::Bridge("мост перезапущен или остановлен".into()));
+        }
+        match result {
+            BridgeProbeResult::Ok(rtt) => {
                 self.health.clear_unreachable();
-                self.supervisor.log(
-                    "info",
-                    &format!("[tg-bridge] Проверка моста: Telegram ответил за {} мс", rtt.as_millis()),
-                );
+                let recovered = self.degraded_reason.write().take().is_some();
+                if log_result {
+                    self.supervisor.log(
+                        "info",
+                        &format!("[tg-bridge] Проверка моста: Telegram ответил за {} мс", rtt.as_millis()),
+                    );
+                } else if recovered {
+                    self.supervisor.log("info", "[tg-bridge] Проверка моста снова проходит, деградация снята");
+                }
                 Ok(rtt)
             }
-            tg_ws_proxy_rs::check::BridgeProbeResult::Fail(e) => {
-                self.supervisor.log(
-                    "warn",
-                    &format!(
-                        "[tg-bridge] Проверка моста не прошла: {}",
-                        self.redact_secret(&format!("{e}"))
-                    ),
-                );
-                Err(TgProxyError::Bridge(format!("проверка не прошла: {e}")))
+            BridgeProbeResult::Fail(e) => {
+                let reason = self.redact_secret(&e);
+                let previous = self.degraded_reason.write().replace(reason.clone());
+                if log_result || previous.as_ref() != Some(&reason) {
+                    self.supervisor.log("warn", &format!("[tg-bridge] Проверка моста не прошла: {reason}"));
+                }
+                Err(TgProxyError::Bridge(format!("проверка не прошла: {reason}")))
             }
         }
     }
 
     /// Generates a fresh CSPRNG secret and persists it.
     pub fn regenerate_secret(&self) -> Result<String, TgProxyError> {
-        self.ensure_config_change_allowed()?;
+        let _guard = self.lock_config()?;
         let secret = Self::generate_secret();
         let secret_clone = secret.clone();
         crate::platform::settings::update_settings(|settings| {
@@ -1197,6 +1495,95 @@ mod tests {
     use super::*;
 
     const TEST_SECRET: &str = "0123456789abcdef0123456789abcdef";
+
+    #[tokio::test]
+    async fn self_check_cannot_clear_client_warnings_even_with_concurrent_clients() {
+        use tokio::io::AsyncReadExt;
+        use tokio::net::{TcpListener, TcpStream};
+
+        let health = BridgeHealth::new();
+        for _ in 0..STALE_BAD_HANDSHAKE_THRESHOLD {
+            health.record_bad_handshake();
+        }
+        *health.rotated.write() = true;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let mut check = Box::pin(tg_ws_proxy_rs::check::probe_bridge_listener_observed(
+            addr, &[0x11; 16], 2, Duration::from_secs(5), |peer| health.register_probe(peer),
+        ));
+        let event = |peer| format!("[{peer}] handshake ok: DC2 proto=PaddedIntermediate");
+        let (socket, peer) = tokio::select! {
+            result = &mut check => panic!("check ended before listener received data: {result:?}"),
+            accepted = async {
+                let (mut socket, peer) = listener.accept().await.unwrap();
+                socket.read_exact(&mut [0; 1]).await.unwrap();
+                (socket, peer)
+            } => accepted,
+        };
+        assert!(!health.record_good_handshake(&event(peer)));
+        let snapshot = health.snapshot();
+        assert!(snapshot.0 && snapshot.1);
+        assert_eq!(snapshot.2, STALE_BAD_HANDSHAKE_THRESHOLD);
+        let client = TcpStream::connect(addr).await.unwrap();
+        assert!(health.record_good_handshake(&event(client.local_addr().unwrap())));
+        let snapshot = health.snapshot();
+        assert!(!snapshot.0 && !snapshot.1);
+        assert_eq!(snapshot.2, 0);
+        drop(check);
+        assert!(!health.is_probe_handshake(&event(peer)));
+        drop(socket);
+    }
+
+    #[tokio::test]
+    async fn overlapping_checks_share_one_probe_and_stop_cancels_both() {
+        let checks = BridgeChecks::default();
+        let mut manual = Box::pin(checks.begin().measure(std::future::pending()));
+        let mut periodic = Box::pin(checks.begin().measure(async { panic!("duplicate network check") }));
+        tokio::select! {
+            biased;
+            _ = &mut manual => panic!("manual check should wait"),
+            _ = &mut periodic => panic!("scheduled check should wait"),
+            _ = std::future::ready(()) => {}
+        }
+        checks.cancel();
+        let next = checks.begin().measure(async { BridgeProbeResult::Ok(Duration::from_millis(25)) });
+        tokio::time::timeout(Duration::from_secs(1), async {
+            let (fresh, old, timer) = tokio::join!(next, manual, periodic);
+            assert!(matches!(fresh, Ok(BridgeProbeResult::Ok(d)) if d == Duration::from_millis(25)));
+            assert!(old.is_err() && timer.is_err());
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn stopped_before_first_poll_cannot_probe_the_restarted_listener() {
+        let checks = BridgeChecks::default();
+        let old = checks.begin();
+        checks.cancel();
+        let fresh = checks.begin();
+        assert!(old.measure(async { panic!("old probe reached the listener") }).await.is_err());
+        let rtt = Duration::from_millis(37);
+        let result = fresh.measure(async { BridgeProbeResult::Ok(rtt) }).await;
+        assert!(matches!(result, Ok(BridgeProbeResult::Ok(d)) if d == rtt));
+    }
+
+    #[test]
+    fn status_from_older_svc_defaults_degraded_reason_to_none() {
+        let status: TgProxyStatus = serde_json::from_value(serde_json::json!({
+            "state": "running",
+            "host": "127.0.0.1",
+            "port": 1443,
+            "secret": TEST_SECRET,
+            "link_secret": format!("dd{TEST_SECRET}"),
+            "tg_link": "",
+            "uptime_secs": 1,
+            "last_error": null,
+            "mode": "auto",
+            "lan_enabled": false,
+            "lan_ip": null
+        }))
+        .unwrap();
+        assert_eq!(status.degraded_reason, None);
+    }
 
     #[test]
     fn link_ip_is_loopback_when_lan_off() {
@@ -1341,6 +1728,27 @@ mod tests {
     }
 
     #[test]
+    fn worker_routes_are_checked_and_direct_mode_stays_direct() {
+        use tg_ws_proxy_rs::config::UpstreamTier;
+        let mut routes = TelegramRoutes { media: MediaRoute::Worker, workers: vec![] };
+        assert!(routes.normalized().is_err());
+        for invalid in ["user@site.example", "127.0.0.1", "site.example/path", "a.example:443", "-x.example"] {
+            routes.workers = vec![invalid.into()];
+            assert!(routes.normalized().is_err());
+        }
+        routes.workers = vec!["https://ONE.example/".into(), "one.example".into(), "two.example".into()];
+        let build = |mode| TgProxyManager::bridge_config(TGWS_DEFAULT_HOST, 1443, TEST_SECRET, mode, TGWS_DEFAULT_HOST, &routes).unwrap();
+        let cfg = build("auto");
+        assert_eq!(cfg.cf_worker_domains(), ["one.example", "two.example"]);
+        assert!(cfg.forced_upstreams(false).is_none());
+        assert_eq!(cfg.forced_upstreams(true).unwrap()[0], UpstreamTier::Cfworker);
+        assert_eq!(build("cfproxy").forced_upstreams(false).unwrap()[0], UpstreamTier::Cfworker);
+        let cfg = build("direct");
+        assert!(cfg.cf_worker_domains().is_empty());
+        assert_eq!(cfg.forced_upstreams(true).unwrap(), [UpstreamTier::Ws, UpstreamTier::Tcp]);
+    }
+
+    #[test]
     fn bridge_config_advertises_the_passed_link_ip() {
         // Regression test for issue #3: without --link-ip the library
         // auto-detects the LAN IP even when bound to loopback, so the
@@ -1351,6 +1759,7 @@ mod tests {
             TEST_SECRET,
             "auto",
             TGWS_DEFAULT_HOST,
+            &TelegramRoutes::default(),
         )
         .expect("bridge config must parse");
         assert_eq!(cfg.link_host(), "127.0.0.1");
@@ -1361,8 +1770,111 @@ mod tests {
             TEST_SECRET,
             "auto",
             "192.168.1.121",
+            &TelegramRoutes::default(),
         )
         .expect("bridge config must parse");
         assert_eq!(cfg.link_host(), "192.168.1.121");
+    }
+
+    #[test]
+    fn bridge_config_always_pins_dc_targets() {
+        // Regression: `--default-domains` suppresses the crate's built-in
+        // DC targets, so without an explicit `--dc-ip` the direct-WebSocket
+        // tier is skipped for every DC and the bridge falls straight to
+        // raw TCP. Every mode must carry the targets.
+        for mode in ["auto", "cfproxy", "direct"] {
+            let cfg = TgProxyManager::bridge_config(
+                TGWS_DEFAULT_HOST,
+                1443,
+                TEST_SECRET,
+                mode,
+                TGWS_DEFAULT_HOST,
+                &TelegramRoutes::default(),
+            )
+            .expect("bridge config must parse");
+            let redirects = cfg.dc_redirects();
+            assert_eq!(
+                redirects.get(&2).map(String::as_str),
+                Some("149.154.167.220"),
+                "mode {mode} must route DC 2 to the direct-WS target"
+            );
+            assert_eq!(
+                redirects.get(&4).map(String::as_str),
+                Some("149.154.167.220"),
+                "mode {mode} must route DC 4 to the direct-WS target"
+            );
+        }
+    }
+
+    #[test]
+    fn bridge_config_pins_cf_edges_only_where_cf_is_used() {
+        // The CF edge pin keeps the CF tier working when the `kws{N}` names
+        // resolve to poisoned addresses. "direct" never uses that tier, so
+        // the flag must not be passed there.
+        for mode in ["auto", "cfproxy"] {
+            let cfg = TgProxyManager::bridge_config(
+                TGWS_DEFAULT_HOST,
+                1443,
+                TEST_SECRET,
+                mode,
+                TGWS_DEFAULT_HOST,
+                &TelegramRoutes::default(),
+            )
+            .expect("bridge config must parse");
+            let pinned: Vec<String> = cfg.cf_ips.iter().map(|ip| ip.to_string()).collect();
+            assert_eq!(
+                pinned,
+                TGWS_CF_EDGE_IPS
+                    .iter()
+                    .map(|ip| ip.to_string())
+                    .collect::<Vec<_>>(),
+                "mode {mode} must pin the Cloudflare edges"
+            );
+        }
+
+        let cfg = TgProxyManager::bridge_config(
+            TGWS_DEFAULT_HOST,
+            1443,
+            TEST_SECRET,
+            "direct",
+            TGWS_DEFAULT_HOST,
+            &TelegramRoutes::default(),
+        )
+        .expect("bridge config must parse");
+        assert!(
+            cfg.cf_ips.is_empty(),
+            "direct mode must not pin Cloudflare edges"
+        );
+    }
+
+    #[test]
+    fn bridge_log_filter_keeps_vendor_debug_and_drops_dependency_trace() {
+        // The stale-secret detection depends on the vendor's DEBUG handshake
+        // lines, while the connection-pool chatter that used to rotate the log
+        // comes from `hyper-util` at TRACE/DEBUG. Both must keep their current
+        // verdicts, or the log either goes silent on real problems or drowns
+        // in dependency noise again.
+        let filter = bridge_log_filter();
+
+        assert!(filter.would_enable(VENDOR_LOG_TARGET, &tracing::Level::DEBUG));
+        assert!(filter.would_enable("tg_ws_proxy_rs::proxy", &tracing::Level::DEBUG));
+        assert!(filter.would_enable(VENDOR_LOG_TARGET, &tracing::Level::INFO));
+
+        for target in [
+            "hyper_util::client::legacy::connect::http",
+            "hyper_util::client::legacy::pool",
+            "hyper::proto::h1",
+        ] {
+            for level in [tracing::Level::TRACE, tracing::Level::DEBUG] {
+                assert!(
+                    !filter.would_enable(target, &level),
+                    "{target} must not log at {level:?}"
+                );
+            }
+            // Warnings and errors from any crate still reach the log.
+            assert!(filter.would_enable(target, &tracing::Level::WARN));
+        }
+        assert!(!filter.would_enable(VENDOR_LOG_TARGET, &tracing::Level::TRACE));
+        assert!(filter.would_enable("reqwest::connect", &tracing::Level::ERROR));
     }
 }

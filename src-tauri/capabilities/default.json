@@ -2,6 +2,7 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "Default capabilities for the main window",
+  "platforms": ["windows", "linux"],
   "windows": [
     "main"
   ],
@@ -28,6 +29,12 @@
       "allow": [
         {
           "url": "https://github.com/*"
+        },
+        {
+          "url": "https://pay.cloudtips.ru/p/b567c604"
+        },
+        {
+          "url": "https://one.one.one.one/"
         },
         {
           "url": "tg://*"

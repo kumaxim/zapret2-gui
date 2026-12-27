@@ -1,48 +1,40 @@
+import { TelegramView } from "./TelegramView";
+import { ServiceCards } from '../ServiceCards';
+import type { ProbeHistory } from '../../utils/probeHistory';
+import type { Layout } from '../ExpertLayout';
 import React from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { motion, Variants } from "framer-motion";
 import {
-  Zap,
-  Globe2,
-  Tv,
   Wrench,
-  Mic,
-  ChevronRight,
   AlertTriangle,
   Loader2,
-  Activity,
-  RefreshCw,
+  ArrowUpRight, Check, ChevronDown, Gamepad2, Layers, PlaySquare, SlidersHorizontal,
   Sparkles,
-  Eye,
-  AppWindow,
-  MessageCircle,
-  Volume2,
-  Send,
 } from "lucide-react";
 import {
-  SupervisorStatus,
+  EngineViewStatus,
   DiagnosticsReport,
   LuaStrategy,
   SplitTunnelMode,
-  ProbeMetric,
   WindivertRepairResult,
 } from "../../types";
 import { useI18n } from "../../i18n";
-import { HeroOrb, OrbState } from "../HeroOrb";
-import { Sparkline } from "../Sparkline";
-import { SpotlightCard } from "../SpotlightCard";
-import { TransportsSection } from "../TransportsSection";
-import { GoalPicker } from "../GoalPicker";
-import { useAutoTune } from "../AutoTuneModal";
-import { AppSplitModal } from "../AppSplitModal";
-import { CustomConfigGateModal } from "../CustomConfigGateModal";
+import { HorizonScene } from '../HorizonScene';
+import { EngineUptime } from '../EngineUptime';
+import './dashboard.css';
+import { AUTO_TUNE_DEFAULT_GOAL, AutoTuneGoalSelect, useAutoTune, type AutoTuneGoal } from "../AutoTuneModal";
 import { NavTab } from "../Sidebar";
 
+const ExpertDashboard = React.lazy(() => import('./ExpertDashboard'));
+const AppSplitModal = React.lazy(() => import('../AppSplitModal').then(m => ({ default: m.AppSplitModal })));
+const CustomConfigGateModal = React.lazy(() => import('../CustomConfigGateModal').then(m => ({ default: m.CustomConfigGateModal })));
+
 interface DashboardViewProps {
-  /** Shell view mode (redesign): false = Простой вид, true = Эксперт. */
-  expertMode?: boolean;
-  status: SupervisorStatus;
+  expertLayout?: Layout;
+  onLayoutChange: (layout: Layout) => void;
+  status: EngineViewStatus;
   diagnostics: DiagnosticsReport;
+  history: ProbeHistory;
   strategies: LuaStrategy[];
   selectedStrategyId: string;
   splitTunnelMode: SplitTunnelMode;
@@ -60,24 +52,13 @@ interface DashboardViewProps {
   onExpertModeChange?: (expert: boolean) => void;
 }
 
-const listVariants: Variants = {
-  hidden: {},
-  show: { transition: { staggerChildren: 0.08, delayChildren: 0.05 } },
-};
-const itemVariants: Variants = {
-  hidden: { opacity: 0, y: 18 },
-  show: {
-    opacity: 1,
-    y: 0,
-    transition: { duration: 0.5, ease: [0.22, 1, 0.36, 1] },
-  },
-};
-
 export const DashboardView: React.FC<DashboardViewProps> = React.memo(
   ({
-    expertMode = false,
+    expertLayout,
+    onLayoutChange,
     status,
     diagnostics,
+    history,
     strategies,
     selectedStrategyId,
     splitTunnelMode,
@@ -94,41 +75,10 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
   }) => {
     const { t } = useI18n();
 
-    // Rolling ping history for sparklines (real probe data, 40 samples).
-    // Keyed by diagnostics.timestamp so re-renders without new probe data
-    // don't push duplicates.
-    const pingHist = React.useRef<{ ts: number; data: Record<string, (number | null)[]> }>({
-      ts: -1,
-      data: {},
-    });
-    if (pingHist.current.ts !== diagnostics.timestamp) {
-      pingHist.current.ts = diagnostics.timestamp;
-      for (const [key, v] of [
-        ["yt", diagnostics.youtube.latency_ms],
-        ["dc", diagnostics.discord.latency_ms],
-        ["voice", diagnostics.discord_voice?.latency_ms ?? null],
-        ["tg", diagnostics.telegram?.latency_ms ?? null],
-      ] as const) {
-        const h = pingHist.current.data[key] ?? [];
-        h.push(v);
-        if (h.length > 40) h.shift();
-        pingHist.current.data[key] = h;
-      }
-    }
-    const ytHist = pingHist.current.data["yt"] ?? [];
-    const dcHist = pingHist.current.data["dc"] ?? [];
-    const voiceHist = pingHist.current.data["voice"] ?? [];
-    const tgHist = pingHist.current.data["tg"] ?? [];
-
     const isRunning = status.state === "running";
     const isStarting = status.state === "starting";
     const isStopping = status.state === "stopping";
     const isTransitioning = isStarting || isStopping;
-    const orbState: OrbState = isRunning
-      ? "connected"
-      : isTransitioning
-      ? "connecting"
-      : "idle";
     const orbLabel = isRunning
       ? t.dashboard.stopBypass
       : isTransitioning
@@ -153,23 +103,9 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
     const activeStrat = strategies.find((s) => s.id === status.active_strategy);
     const selectedStrat = strategies.find((s) => s.id === selectedStrategyId);
 
-    // Tunnel mode status (redesign stage 3): the controls moved to
-    // the presets tab — here the dashboard only shows which mode is
-    // active, and whether the running engine still uses another one.
-    const appliedMode = (status.split_tunnel_applied_mode ??
-      null) as SplitTunnelMode | null;
-
-    const formatUptime = (secs: number) => {
-      const hrs = Math.floor(secs / 3600);
-      const mins = Math.floor((secs % 3600) / 60);
-      const s = secs % 60;
-      const { uptimeH: h, uptimeM: m, uptimeS: sec } = t.dashboard;
-      if (hrs > 0) return `${hrs}${h} ${mins}${m} ${s}${sec}`;
-      if (mins > 0) return `${mins}${m} ${s}${sec}`;
-      return `${s}${sec}`;
-    };
-
     // --- Simple view: auto-tune, wizard custom goal, app-split summary ---
+
+    const [autoTuneGoal, setAutoTuneGoal] = React.useState<AutoTuneGoal>(AUTO_TUNE_DEFAULT_GOAL);
 
     // The very same auto-tune cycle + modal the diagnostics tab hosts;
     // pre-check errors land in a small line under the strategy row.
@@ -202,6 +138,7 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
       setDriverRepair(null);
     }, [status.last_engine_error]);
     const { isAutoTuning, startAutoTune, autoTuneModal } = useAutoTune({
+      goal: autoTuneGoal,
       onSelectAndStartStrategy: onStartStrategy,
       onNavigateTab,
       onError: setAutoTuneError,
@@ -227,38 +164,11 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
         // Row falls back to the "off" text; the modal itself reports errors.
       }
     }, []);
+    const expertMode = !!expertLayout;
     React.useEffect(() => {
-      void refreshAppSplitSummary();
-    }, [refreshAppSplitSummary]);
-
-    const statusPill = (
-      <span
-        className={`inline-flex items-center gap-2 rounded-full border px-3 py-1 text-xs font-semibold tracking-wide uppercase ${
-          isRunning
-            ? "hero-pill-running border-emerald-500/30 bg-emerald-500/10 text-emerald-400 shadow-[0_0_20px_rgba(52,211,153,0.22)]"
-            : isTransitioning
-            ? "border-amber-500/30 bg-amber-500/10 text-amber-400"
-            : "border-linestrong bg-raise/60 text-ink4"
-        }`}
-      >
-        <span
-          className={`h-2 w-2 rounded-full ${
-            isRunning
-              ? "hero-pill-dot-running bg-emerald-400"
-              : isTransitioning
-              ? "bg-amber-400 animate-pulse"
-              : "bg-ink5"
-          }`}
-        />
-        {isRunning
-          ? t.dashboard.active
-          : isStarting
-          ? t.dashboard.connecting
-          : isStopping
-          ? t.dashboard.stopping
-          : t.dashboard.stopped}
-      </span>
-    );
+      if (!expertMode) void refreshAppSplitSummary();
+    }, [expertMode, refreshAppSplitSummary]);
+    const openTelegram = React.useCallback(() => onNavigateTab('telegram'), [onNavigateTab]);
 
     const banners = (
       <>
@@ -302,6 +212,11 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
               </div>
             </div>
           )}
+        {status.last_engine_error === 'windivert_open_failed' && status.state !== 'running' && (
+          <div role="alert" className="flex gap-2 rounded-panel border border-warnline bg-warnwash p-4 text-xs text-ink2">
+            <AlertTriangle size={16} className="shrink-0"/>{t.dashboard.windivertOpenFailed}
+          </div>
+        )}
         {/* WinDivert driver broken: the engine died with exit code 177
             because the driver service is disabled or points at a deleted
             folder. One-click repair; the result line comes from the backend
@@ -357,85 +272,19 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
     // ------------------------------------------------------------------
     // Простой вид: hero, wizard, service cards, one status card.
     // ------------------------------------------------------------------
-    if (!expertMode) {
-      const displayStratName = isRunning
-        ? activeStrat?.name ?? status.active_strategy ?? t.dashboard.defaultStrategy
-        : selectedStrat?.name ?? selectedStrategyId;
+    const currentId = isRunning && status.active_strategy ? status.active_strategy : selectedStrategyId;
+    const current = isRunning && status.active_strategy ? activeStrat : selectedStrat;
+    const displayStratName = isRunning && status.active_custom_args
+      ? t.strategies.goalCustom
+      : current?.name || currentId || t.dashboard.defaultStrategy;
+    if (!expertLayout) {
 
-      const renderServiceCard = (
-        name: string,
-        metric: ProbeMetric | undefined,
-        icon: React.ReactNode,
-        tileClass: string,
-        history: (number | null)[]
-      ) => {
-        const st = metric?.status ?? "checking";
-        const word =
-          st === "operational"
-            ? t.dashboard.svcWorks
-            : st === "degraded"
-            ? t.dashboard.svcSlow
-            : st === "blocked"
-            ? t.dashboard.svcDown
-            : t.dashboard.svcChecking;
-        const dot =
-          st === "operational"
-            ? "bg-emerald-400"
-            : st === "degraded"
-            ? "bg-amber-400"
-            : st === "blocked"
-            ? "bg-rose-400"
-            : "bg-amber-400 animate-pulse";
-        // Current latency against a 400 ms scale, coloured like the
-        // status dot. Null latency (blocked/checking) hides the bar —
-        // the dot already says that.
-        const latencyPct =
-          metric?.latency_ms != null
-            ? Math.min(100, Math.max(4, (metric.latency_ms / 400) * 100))
-            : 0;
-        const barColor =
-          st === "operational"
-            ? "bg-emerald-400"
-            : st === "degraded"
-            ? "bg-amber-400"
-            : st === "blocked"
-            ? "bg-rose-400"
-            : "bg-amber-400";
-        return (
-          <SpotlightCard className="t-card p-2.5 relative overflow-hidden">
-            <div className="flex items-center gap-3">
-              <div
-                className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-panel border ${tileClass}`}
-              >
-                {icon}
-              </div>
-              <div className="min-w-0">
-                {/* Name on its own line: «Голосовой чат» no longer loses
-                    its tail to the status dot beside it. */}
-                <div className="text-xs font-semibold text-ink truncate">{name}</div>
-                <div className="text-[11px] text-ink4 mt-0.5 flex items-center gap-1.5">
-                  <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
-                  <span className="truncate">
-                    {word}
-                    {metric?.latency_ms != null ? ` ${metric.latency_ms} ms` : ""}
-                  </span>
-                </div>
-              </div>
-            </div>
-            {/* Latency history (real probe data, same 40-sample buffer
-                as the expert view) + the current-latency bar below. */}
-            <div className="mt-2">
-              <Sparkline values={history} width={200} height={24} className="w-full h-auto" />
-            </div>
-            {latencyPct > 0 && (
-              <span
-                className={`absolute bottom-0 left-0 h-[3px] rounded-full ${barColor}`}
-                style={{ width: `${latencyPct}%` }}
-              />
-            )}
-          </SpotlightCard>
-        );
-      };
+      const goals = [
+        { key: "youtube", icon: PlaySquare, title: t.strategies.goalYoutube, presetId: "flowseal-alt" },
+        { key: "discord", icon: Gamepad2, title: t.strategies.goalDiscord, presetId: "flowseal-fake-tls-auto" },
+        { key: "all", icon: Layers, title: t.strategies.goalAll, presetId: "flowseal-alt11" },
+        { key: "custom", icon: SlidersHorizontal, title: t.strategies.goalCustom, presetId: null },
+      ];
 
       const appSplitText =
         appSplitSummary === null || appSplitSummary.mode === "disabled"
@@ -444,218 +293,128 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
           ? t.dashboard.appsOnly.replace("{n}", String(appSplitSummary.count))
           : t.dashboard.appsOutside.replace("{n}", String(appSplitSummary.count));
 
+      const statusWord = isRunning
+        ? t.dashboard.active
+        : isStarting
+        ? t.dashboard.connecting
+        : isStopping
+        ? t.dashboard.stopping
+        : t.dashboard.stopped;
+
       return (
-        <motion.div
-          className="space-y-2.5 pb-3"
-          initial="hidden"
-          animate="show"
-          variants={listVariants}
-        >
+        <div className="dashboard-board">
           {banners}
 
-          {/* Hero: orb + plain-language status */}
-          <motion.div
-            variants={itemVariants}
-            className="t-card relative overflow-hidden px-5 py-4"
-          >
-            <span
-              aria-hidden
-              className={`pointer-events-none absolute -right-16 -top-24 h-72 w-72 rounded-full blur-3xl transition-colors duration-1000 ${
-                isRunning ? "hero-glow-running bg-emerald-500/[0.13]" : "bg-accent/[0.09]"
-              }`}
-            />
-            <span
-              aria-hidden
-              className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-accent-line to-transparent"
-            />
-            <div className="relative flex items-center justify-between gap-6">
-              <div className="space-y-2 max-w-xl">
-                {statusPill}
-                <h1
-                  className={`text-3xl font-extrabold tracking-tight leading-none ${
-                    isRunning
-                      ? "hero-title-running bg-gradient-to-r from-emerald-300 via-emerald-400 to-teal-300 bg-clip-text text-transparent"
-                      : "text-ink"
-                  }`}
-                >
-                  {heroHeadline}
-                </h1>
-                <p className="text-sm text-ink3 leading-relaxed">
-                  {isRunning ? t.dashboard.simpleOnText : heroTransitionText ?? t.dashboard.simpleOffText}
-                </p>
-                {isRunning && status.uptime_secs > 0 && (
-                  <div className="text-xs text-ink4">
-                    {t.dashboard.uptime} {formatUptime(status.uptime_secs)}
-                  </div>
-                )}
+          {/* ── Hero: headline over a horizon; the sun is the switch ── */}
+          <section className="dawn-panel" data-on={isRunning}>
+            <HorizonScene on={isRunning} busy={isTransitioning} label={orbLabel} onToggle={isRunning ? onStop : onStart}/>
+            <div className="dawn-copy">
+              <div className="dawn-status font-mono">
+                <span className={isTransitioning ? 'animate-pulse' : ''}/>
+                {status.state === 'error' ? t.status.error : statusWord}
+                {isRunning && <EngineUptime variant="simple" />}
               </div>
-              <div className="flex items-center justify-center shrink-0">
-                <HeroOrb
-                  state={orbState}
-                  onToggle={isRunning ? onStop : onStart}
-                  disabled={isTransitioning}
-                  label={orbLabel}
-                  compact
-                />
-              </div>
+              <h1 aria-live="polite"><span key={heroHeadline}>{heroHeadline}</span></h1>
+              <p>{isRunning ? t.dashboard.simpleOnText : heroTransitionText ?? t.dashboard.simpleOffText}</p>
             </div>
-          </motion.div>
-
-          {/* Wizard: what do you want to unblock? */}
-          <motion.div variants={itemVariants}>
-            <GoalPicker
-              strategies={strategies}
-              selectedStrategyId={selectedStrategyId}
-              disabled={isTransitioning}
-              onSelectStrategy={onSelectStrategy}
-              onStartStrategy={onStartStrategy}
-              onCustomGoal={() => setIsCustomGateOpen(true)}
-              compact
-            />
-          </motion.div>
-
-          {/* Service availability: four compact cards from the live probes */}
-          <motion.div variants={itemVariants}>
-            <div className="flex items-center justify-between mb-1.5 px-0.5">
-              <div className="flex items-center gap-2">
-                <Activity className="h-4 w-4 text-accent" />
-                <h2 className="text-[13px] font-bold text-ink">
-                  {t.dashboard.servicesTitle}
-                </h2>
-              </div>
-              <button
-                type="button"
-                onClick={onRefreshProbes}
-                disabled={isRefreshingProbes}
-                className="flex items-center gap-1.5 text-[11px] px-2.5 py-1 rounded-control bg-raise/60 hover:bg-hovert border border-line text-ink3 hover:text-ink transition-all cursor-pointer disabled:opacity-50"
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${isRefreshingProbes ? "animate-spin text-accent" : ""}`}
-                />
-                <span>{t.dashboard.checkBtn}</span>
-              </button>
-            </div>
-            <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-              {renderServiceCard(
-                "YouTube",
-                diagnostics.youtube,
-                <Tv className="h-4 w-4" />,
-                "bg-red-500/10 border-red-500/20 text-red-400",
-                ytHist
-              )}
-              {renderServiceCard(
-                "Discord",
-                diagnostics.discord,
-                <MessageCircle className="h-4 w-4" />,
-                "bg-indigo-500/10 border-indigo-500/20 text-indigo-300",
-                dcHist
-              )}
-              {renderServiceCard(
-                t.dashboard.svcVoice,
-                diagnostics.discord_voice,
-                <Volume2 className="h-4 w-4" />,
-                "bg-violet-500/10 border-violet-500/20 text-violet-300",
-                voiceHist
-              )}
-              {renderServiceCard(
-                "Telegram",
-                diagnostics.telegram,
-                <Send className="h-4 w-4" />,
-                "bg-sky-500/10 border-sky-500/20 text-sky-300",
-                tgHist
-              )}
-            </div>
-          </motion.div>
-
-          {/* One status card: strategy row, then watchdog + per-app
-              routing side by side (one row instead of two — the simple
-              view must fit 1050×760 without scrolling). */}
-          <motion.div variants={itemVariants} className="t-card p-3.5 space-y-2.5">
-            <div className="flex flex-wrap items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-accent-wash border border-accent-line text-accent">
-                <Zap className="h-4 w-4" />
-              </div>
-              <div className="min-w-0 flex-1">
-                <div className="text-[11px] text-ink4">{t.dashboard.strategyLabel}</div>
-                <div className="text-sm font-semibold text-ink truncate">
-                  {displayStratName}
-                </div>
-              </div>
-              {/* The one gradient CTA in the app (Gemini dawn port):
-                  autopick is the primary action for a plain user, so
-                  it gets the sunrise gradient. Dark text on gold. */}
-              <button
-                type="button"
-                onClick={startAutoTune}
-                disabled={isAutoTuning || isTransitioning}
-                className="flex items-center gap-1.5 rounded-control bg-[linear-gradient(135deg,#fde68a_0%,#fbbf24_30%,#f97316_70%,#e2342a_100%)] px-4 py-1.5 text-xs font-semibold text-amber-950 shadow-[0_4px_18px_rgba(249,115,22,0.35)] hover:brightness-110 active:scale-[0.98] transition-all cursor-pointer disabled:opacity-50"
-              >
-                {isAutoTuning ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                ) : (
-                  <Sparkles className="h-3.5 w-3.5" />
-                )}
-                <span>
-                  {isAutoTuning ? t.diagnostics.autoTuneRunning : t.dashboard.autoTuneBtn}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => onNavigateTab("presets")}
-                className="rounded-control px-3 py-1 text-xs font-medium text-ink4 hover:text-ink hover:bg-hovert border border-line transition-all cursor-pointer"
-              >
-                {t.dashboard.changeStrategy}
-              </button>
-            </div>
-            {autoTuneError && (
-              <p className="text-[11px] text-rose-400">{autoTuneError}</p>
-            )}
-
-            <div className="border-t border-line" />
-
-            <div className="grid grid-cols-2 divide-x divide-line">
-              <div className="flex items-center gap-2.5 pr-3">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-panel bg-raise/60 border border-line text-ink3">
-                  <Eye className="h-4 w-4" />
-                </div>
-                <p className="text-xs text-ink2 leading-snug">
-                  {watchdogOn
-                    ? `${t.dashboard.watchdogOnText} · ${t.dashboard.watchdogEvery.replace(
-                        "{n}",
-                        String(watchdogIntervalMinutes)
-                      )}`
-                    : t.dashboard.watchdogOffText}
-                </p>
-              </div>
-              <div className="flex items-center gap-2.5 pl-3">
-                <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-panel bg-raise/60 border border-line text-ink3">
-                  <AppWindow className="h-4 w-4" />
-                </div>
-                <p className="flex-1 min-w-0 text-xs text-ink2 leading-snug">{appSplitText}</p>
+            <div className="dawn-controls">
+              {/* Strategy: what runs, change it, or let the app pick */}
+              <div className="flex items-center gap-1 text-[12.5px] min-w-0">
+                <span className="text-ink3 mr-1.5">{t.dashboard.strategyLabel}</span>
                 <button
                   type="button"
-                  onClick={() => setIsAppSplitOpen(true)}
-                  className="rounded-control px-2.5 py-1 text-xs font-medium text-ink4 hover:text-ink hover:bg-hovert border border-line transition-all cursor-pointer shrink-0"
+                  onClick={() => onNavigateTab("presets")}
+                  title={`${t.dashboard.changeStrategy} · ${displayStratName}`}
+                  className="flex min-w-0 items-center gap-1.5 font-medium text-ink hover:text-sun1 cursor-pointer"
                 >
-                  {t.appSplit.configure}
+                  <span className="truncate">{displayStratName}</span><ChevronDown size={13} className="shrink-0 text-sun2"/>
+                </button>
+                <span className="h-4 w-px shrink-0 bg-linestrong mx-2"/>
+                <button
+                  type="button"
+                  onClick={startAutoTune}
+                  disabled={isAutoTuning || isTransitioning}
+                  className="inline-flex shrink-0 items-center gap-1.5 text-ink3 hover:text-ink transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-wait"
+                >
+                  {isAutoTuning ? <Loader2 className="h-3 w-3 animate-spin" /> : <Sparkles className="h-3 w-3 text-sun2" />}
+                  {isAutoTuning ? t.diagnostics.autoTuneRunning : t.dashboard.autoTuneBtn}
                 </button>
               </div>
             </div>
-          </motion.div>
+          </section>
+          {autoTuneError && <p role="alert" className="text-xs text-rose-300">{autoTuneError}</p>}
+          <div className="flex flex-wrap items-center justify-end gap-2">
+            <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning || isTransitioning} />
+          </div>
+
+          {/* ── What to unblock ── */}
+          <section>
+            <h2 className="t-section-title">{t.strategies.goalTitle}</h2>
+            <div className="dashboard-goals">
+              {goals.map(g => {
+                const isCurrent = g.presetId !== null && !(isRunning && status.active_custom_args) && currentId === g.presetId;
+                const missing = g.presetId !== null && !strategies.some((s) => s.id === g.presetId);
+                return (
+                  <button
+                    key={g.key}
+                    aria-haspopup={g.presetId ? undefined : 'dialog'}
+                    aria-pressed={g.presetId ? isCurrent : undefined}
+                    type="button"
+                    disabled={isTransitioning || missing}
+                    onClick={() => {
+                      if (g.presetId) {
+                        onSelectStrategy(g.presetId);
+                        onStartStrategy(g.presetId);
+                      } else {
+                        setIsCustomGateOpen(true);
+                      }
+                    }}
+                    className="disabled:cursor-not-allowed disabled:opacity-50"
+                  >
+                    <g.icon aria-hidden size={16}/>{g.title}
+                    {isCurrent && <Check aria-hidden size={14} className="ml-auto"/>}
+                    {!g.presetId && <ArrowUpRight aria-hidden size={14} className="ml-auto"/>}
+                  </button>
+                );
+              })}
+            </div>
+          </section>
+
+          <ServiceCards diagnostics={diagnostics} history={history} onRefresh={onRefreshProbes} refreshing={isRefreshingProbes}/>
+
+          {/* ── Footer notes ── */}
+          <section className="dashboard-notes">
+            <span>
+              {watchdogOn
+                ? `${t.dashboard.watchdogOnText} · ${t.dashboard.watchdogEvery.replace("{n}", String(watchdogIntervalMinutes))}`
+                : t.dashboard.watchdogOffText}
+            </span>
+            <span className="flex shrink-0 items-center gap-3">
+              <span>{appSplitText}</span>
+              <button
+                type="button"
+                onClick={() => setIsAppSplitOpen(true)}
+                className="text-ink2 underline decoration-ink5 underline-offset-4 hover:decoration-ink2 cursor-pointer"
+              >
+                {t.appSplit.configure}
+              </button>
+            </span>
+          </section>
 
           {autoTuneModal}
+          {isAppSplitOpen && <React.Suspense fallback={null}>
           <AppSplitModal
-            isOpen={isAppSplitOpen}
+            isOpen
             onClose={() => {
               setIsAppSplitOpen(false);
               void refreshAppSplitSummary();
             }}
           />
-          {/* The expert dashboard has no wizard: going to Expert from
-              here also lands on the presets tab, where the custom
-              profile modal lives. */}
+          </React.Suspense>}
+          <TelegramView variant="dashboard" onOpen={openTelegram} />
+          {isCustomGateOpen && <React.Suspense fallback={null}>
           <CustomConfigGateModal
-            isOpen={isCustomGateOpen}
+            isOpen
             onClose={() => setIsCustomGateOpen(false)}
             onGoExpert={() => {
               setIsCustomGateOpen(false);
@@ -663,265 +422,31 @@ export const DashboardView: React.FC<DashboardViewProps> = React.memo(
               onNavigateTab("presets");
             }}
           />
-        </motion.div>
+          </React.Suspense>}
+        </div>
       );
     }
 
-    // ------------------------------------------------------------------
-    // Эксперт: the full pre-redesign dashboard, nothing removed —
-    // hero with the tunnel-mode bar, raw probe matrix, transports,
-    // quick hub links.
-    // ------------------------------------------------------------------
-    return (
-      <motion.div
-        className="space-y-4 pb-4"
-        initial="hidden"
-        animate="show"
-        variants={listVariants}
-      >
-        {banners}
-        {/* Hero Control Card */}
-        <motion.div
-          variants={itemVariants}
-          className="t-card relative overflow-hidden p-6 md:p-8"
-        >
-          {/* ambient glow that warms up when the bypass is on */}
-          <span
-            aria-hidden
-            className={`pointer-events-none absolute -right-16 -top-24 h-72 w-72 rounded-full blur-3xl transition-colors duration-1000 ${
-              isRunning ? "hero-glow-running bg-emerald-500/[0.13]" : "bg-accent/[0.09]"
-            }`}
-          />
-          <span
-            aria-hidden
-            className="pointer-events-none absolute inset-x-10 top-0 h-px bg-gradient-to-r from-transparent via-accent-line to-transparent"
-          />
-          <div className="relative flex flex-col md:flex-row md:items-center justify-between gap-8">
-            {/* Status and Active Info */}
-            <div className="space-y-4 max-w-xl">
-              {statusPill}
-
-              <h1
-                className={`text-3xl md:text-[2.6rem] font-extrabold tracking-tight leading-none ${
-                  isRunning
-                    ? "hero-title-running bg-gradient-to-r from-emerald-300 via-emerald-400 to-teal-300 bg-clip-text text-transparent"
-                    : "text-ink"
-                }`}
-              >
-                {heroHeadline}
-              </h1>
-              <p className="text-sm text-ink3 leading-relaxed">
-                {isRunning ? (
-                  <>
-                    {t.dashboard.activePreset}{" "}
-                    <span className="font-semibold text-ink">
-                      {activeStrat ? activeStrat.name : status.active_strategy || t.dashboard.defaultStrategy}
-                    </span>
-                    .{" "}{t.dashboard.filteringNote}
-                  </>
-                ) : (
-                  heroTransitionText ?? t.dashboard.hint
-                )}
-              </p>
-              {isRunning && (status.uptime_secs > 0 || status.pid) && (
-                <div className="flex items-center gap-3 text-xs font-mono text-ink4">
-                  {status.uptime_secs > 0 && (
-                    <span>{t.dashboard.uptime} {formatUptime(status.uptime_secs)}</span>
-                  )}
-                  {status.pid && <span className="text-ink5">{t.status.pid}: {status.pid}</span>}
-                </div>
-              )}
-            </div>
-
-            {/* Hero Power Orb */}
-            <div className="flex items-center justify-center md:pr-8 shrink-0">
-              <HeroOrb
-                state={orbState}
-                onToggle={isRunning ? onStop : onStart}
-                disabled={isTransitioning}
-                label={orbLabel}
-              />
-            </div>
-          </div>
-
-          {/* Tunnel mode: status only — the controls live on the
-              presets tab now (redesign stage 3). */}
-          <div className="mt-5 pt-4 border-t border-line flex items-center justify-between gap-3">
-            <div className="text-xs text-ink3 min-w-0">
-              <span className="font-semibold text-ink">
-                {t.presetsTab.tunnelModeLine}:{" "}
-              </span>
-              {splitTunnelMode === "game_mode"
-                ? t.sidebar.modeGame
-                : splitTunnelMode === "strict"
-                ? t.sidebar.modeStrict
-                : t.sidebar.modeFull}
-              {appliedMode !== null && appliedMode !== splitTunnelMode && (
-                <span className="text-amber-400/90">
-                  {" "}
-                  · {t.splitTunnel.restartHint}
-                </span>
-              )}
-            </div>
-            <button
-              type="button"
-              onClick={() => onNavigateTab("presets")}
-              className="shrink-0 rounded-control border border-line bg-raise hover:bg-hovert px-2.5 py-1.5 text-xs font-medium text-ink3 transition-colors cursor-pointer"
-            >
-              {t.presetsTab.changeMode}
-            </button>
-          </div>
-        </motion.div>
-
-        {/* Live Service Diagnostics Quick Matrix */}
-        <motion.div
-          variants={itemVariants}
-          className="grid grid-cols-1 md:grid-cols-2 gap-4"
-        >
-          {/* YouTube Probe Card */}
-          <div className="t-card p-4 flex items-center justify-between hover-lift">
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel bg-red-500/10 border border-red-500/20 text-red-400">
-                <Tv className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h4 className="text-xs font-semibold text-ink">YouTube & GoogleVideo</h4>
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      diagnostics.youtube.status === "operational"
-                        ? "bg-emerald-400"
-                        : diagnostics.youtube.status === "checking"
-                        ? "bg-amber-400 animate-pulse"
-                        : "bg-rose-400"
-                    }`}
-                  />
-                </div>
-                <p className="text-[11px] text-ink4 mt-0.5">
-                  {diagnostics.youtube.message || t.dashboard.checkingConnection}
-                </p>
-              </div>
-            </div>
-            <div className="text-right flex flex-col items-end gap-1">
-              {diagnostics.youtube.latency_ms !== null ? (
-                <span className="text-xs font-mono font-semibold text-emerald-400">
-                  {diagnostics.youtube.latency_ms} ms
-                </span>
-              ) : (
-                <span className="text-xs font-mono text-ink5">—</span>
-              )}
-              <Sparkline values={ytHist} width={110} height={30} />
-            </div>
-          </div>
-
-          {/* Discord Voice & Gateway Probe Card */}
-          <div className="t-card p-4 flex items-center justify-between hover-lift">
-            <div className="flex items-center gap-3.5">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-panel bg-accent-wash border border-accent-line text-accent">
-                <Mic className="h-5 w-5" />
-              </div>
-              <div>
-                <div className="flex items-center gap-2">
-                  <h4 className="text-xs font-semibold text-ink">Discord Voice & Gateway</h4>
-                  <span
-                    className={`h-2 w-2 rounded-full ${
-                      diagnostics.discord.status === "operational"
-                        ? "bg-emerald-400"
-                        : diagnostics.discord.status === "checking"
-                        ? "bg-amber-400 animate-pulse"
-                        : "bg-rose-400"
-                    }`}
-                  />
-                </div>
-                <p className="text-[11px] text-ink4 mt-0.5">
-                  {diagnostics.discord.message || t.dashboard.checkingConnection}
-                </p>
-              </div>
-            </div>
-            <div className="text-right flex flex-col items-end gap-1">
-              {diagnostics.discord.latency_ms !== null ? (
-                <span className="text-xs font-mono font-semibold text-emerald-400">
-                  {diagnostics.discord.latency_ms} ms
-                </span>
-              ) : (
-                <span className="text-xs font-mono text-ink5">—</span>
-              )}
-              <Sparkline values={dcHist} width={110} height={30} />
-            </div>
-          </div>
-        </motion.div>
-
-        {/* Camouflage transports (self-contained section) */}
-        <motion.div variants={itemVariants}>
-          <TransportsSection />
-        </motion.div>
-
-        {/* Quick Hub Navigation Cards */}
-        <motion.div
-          variants={itemVariants}
-          className="grid grid-cols-1 md:grid-cols-3 gap-3"
-        >
-          {/* Card 1: Strategies */}
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => onNavigateTab("presets")}
-            onKeyDown={(e) => e.key === "Enter" && onNavigateTab("presets")}
-            className="group cursor-pointer t-card p-4 hover-lift"
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="flex items-center gap-2 text-accent">
-                <Zap className="h-4 w-4" />
-                <span className="text-xs font-semibold">{t.dashboard.hubPresets}</span>
-              </div>
-              <ChevronRight className="h-4 w-4 text-ink5 group-hover:text-accent group-hover:translate-x-0.5 transition-all" />
-            </div>
-            <p className="text-[11px] text-ink4 leading-relaxed">
-              {t.dashboard.hubPresetsDesc}
-            </p>
-          </div>
-
-          {/* Card 2: DNS & Speedtest */}
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => onNavigateTab("dns")}
-            onKeyDown={(e) => e.key === "Enter" && onNavigateTab("dns")}
-            className="group cursor-pointer t-card p-4 hover-lift"
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="flex items-center gap-2 text-accent">
-                <Globe2 className="h-4 w-4" />
-                <span className="text-xs font-semibold">{t.dashboard.hubDns}</span>
-              </div>
-              <ChevronRight className="h-4 w-4 text-ink5 group-hover:text-accent group-hover:translate-x-0.5 transition-all" />
-            </div>
-            <p className="text-[11px] text-ink4 leading-relaxed">
-              {t.dashboard.hubDnsDesc}
-            </p>
-          </div>
-
-          {/* Card 3: Auto-Doctor & Diagnostics */}
-          <div
-            role="button"
-            tabIndex={0}
-            onClick={() => onNavigateTab("diagnostics")}
-            onKeyDown={(e) => e.key === "Enter" && onNavigateTab("diagnostics")}
-            className="group cursor-pointer t-card p-4 hover-lift"
-          >
-            <div className="flex items-center justify-between mb-2">
-              <div className="flex items-center gap-2 text-amber-400">
-                <Wrench className="h-4 w-4" />
-                <span className="text-xs font-semibold">{t.dashboard.hubDoctor}</span>
-              </div>
-              <ChevronRight className="h-4 w-4 text-ink5 group-hover:text-amber-400 group-hover:translate-x-0.5 transition-all" />
-            </div>
-            <p className="text-[11px] text-ink4 leading-relaxed">
-              {t.dashboard.hubDoctorDesc}
-            </p>
-          </div>
-        </motion.div>
-      </motion.div>
-    );
+    return <>
+      {banners}
+      <ExpertDashboard
+        layout={expertLayout}
+        onLayoutChange={onLayoutChange}
+        status={status}
+        headline={heroHeadline}
+        strategy={current}
+        strategyName={displayStratName}
+        mode={splitTunnelMode}
+        watchdog={watchdogOn}
+        interval={watchdogIntervalMinutes}
+        onToggle={isRunning ? onStop : onStart}
+        onNavigate={onNavigateTab}
+        diagnostics={diagnostics}
+        history={history}
+        onRefresh={onRefreshProbes}
+        refreshing={isRefreshingProbes}
+      />
+      {autoTuneModal}
+    </>;
   }
 );

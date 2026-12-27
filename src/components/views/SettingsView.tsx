@@ -27,11 +27,11 @@ import { Language } from "../../i18n/types";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  AutostartStatus,
   UpdateInfo,
   WindivertDriverStatus,
   WindivertRepairResult,
 } from "../../types";
-import { AppSplitModal } from "../AppSplitModal";
 import {
   ACCENT_PRESETS,
   applyAccent,
@@ -40,6 +40,13 @@ import {
   currentAccentFill,
   writeDraftAccent,
 } from "../../utils/accent";
+import { ThemePicker } from "../ThemePicker";
+import { NetworkSettings } from '../NetworkSettings';
+import { useNetwork } from '../../utils/network';
+import { ExpertNav } from '../ExpertNav';
+import { useTheme } from "../../utils/theme";
+
+const AppSplitModal = React.lazy(() => import('../AppSplitModal').then(m => ({ default: m.AppSplitModal })));
 
 /** External links opened via the opener plugin (L-2). The capability allowlist
  *  restricts this to https://github.com/* — no webview navigation is enabled. */
@@ -64,7 +71,7 @@ interface SettingsViewProps {
       a working bypass. The check stays available. */
   engineRunning?: boolean;
   onRelaunchElevated: () => void;
-  isAutostart: boolean;
+  autostart: AutostartStatus | null;
   onToggleAutostart: () => void;
   isTogglingAutostart: boolean;
   onKillStray: () => void;
@@ -114,7 +121,7 @@ export const SettingsView: React.FC<SettingsViewProps> = React.memo(
     adminGateApplicable,
     engineRunning = false,
     onRelaunchElevated,
-    isAutostart,
+    autostart,
     onToggleAutostart,
     isTogglingAutostart,
     onKillStray,
@@ -154,6 +161,10 @@ engineDebug,
     updateInfo,
   }) => {
     const { language, setLanguage, t } = useI18n();
+    const network = useNetwork();
+    // Subscribed so the accent swatches re-evaluate the theme default
+    // (currentAccentFill) right after a theme switch.
+    useTheme();
     const [isAppSplitOpen, setIsAppSplitOpen] = React.useState(false);
 
     // WinDivert driver check + reset (Solaris port): the same
@@ -383,11 +394,13 @@ engineDebug,
       // 7px scrollable at 1050x760.
       return (
         <div className="space-y-3 max-w-4xl">
+          <NetworkSettings />
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <ThemePicker className="lg:col-span-2 stagger-item" />
             {/* Accent color — full width */}
             <div className="t-card p-3 space-y-2 lg:col-span-2 stagger-item" style={{ "--stagger-i": 0 } as React.CSSProperties}>
               <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-accent-fill/20 to-accent-fill/5 border border-accent-line text-accent">
+                <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
                   <Palette className="h-4 w-4" />
                 </div>
                 <h3 className="text-xs font-semibold text-ink">{t.settingsTab.accentTitle}</h3>
@@ -433,7 +446,7 @@ engineDebug,
                   value={customDraft ?? currentFill}
                   onChange={(e) => handleCustomColorChange(e.target.value)}
                   onBlur={() => flushCustomAccentSave()}
-                  className="h-6 w-9 shrink-0 cursor-pointer rounded-control border border-line bg-transparent p-0.5"
+                  className="accent-picker h-6 w-9 shrink-0 cursor-pointer rounded-control"
                 />
                 <span className="font-medium">{t.settingsTab.accentCustom}</span>
               </label>
@@ -445,7 +458,7 @@ engineDebug,
                 not fit a third of a half-width card and truncated. */}
             <div className="t-card p-3 flex flex-col stagger-item" style={{ "--stagger-i": 1 } as React.CSSProperties}>
               <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-accent-fill/20 to-accent-fill/5 border border-accent-line text-accent">
+                <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
                   <Globe className="h-4 w-4" />
                 </div>
                 <h3 className="text-xs font-semibold text-ink">{t.settingsTab.languageSection}</h3>
@@ -478,7 +491,7 @@ engineDebug,
             <div className="t-card p-3 space-y-2 stagger-item" style={{ "--stagger-i": 1 } as React.CSSProperties}>
               <div className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-3 min-w-0">
-                  <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-accent-fill/20 to-accent-fill/5 border border-accent-line text-accent">
+                  <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
                     <ShieldCheck className="h-4 w-4" />
                   </div>
                   <h3 className="text-xs font-semibold text-ink truncate">{t.settingsTab.watchdogTitle}</h3>
@@ -497,6 +510,7 @@ engineDebug,
               <p className="text-[11px] text-ink4 leading-relaxed">
                 {t.settingsTab.watchdogShort}
               </p>
+              {watchdogOn && network?.economy && <p className="text-[11px] text-accent">{t.network.watchdogPaused}</p>}
 
               {/* Label above the chips: label + 4 chips on one line
                   wrapped "60 мин" onto a second row. */}
@@ -543,7 +557,7 @@ engineDebug,
             {/* Updates — full width */}
             <div className="t-card p-3 space-y-2 lg:col-span-2 stagger-item" style={{ "--stagger-i": 2 } as React.CSSProperties}>
               <div className="flex items-center gap-3">
-                <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-accent-fill/20 to-accent-fill/5 border border-accent-line text-accent">
+                <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
                   <ArrowDownToLine className="h-4 w-4" />
                 </div>
                 <h3 className="text-xs font-semibold text-ink">{t.update.sectionTitle}</h3>
@@ -636,9 +650,12 @@ engineDebug,
     }
 
     return (
-      <div className="space-y-4 pb-4 max-w-4xl">
+      <div className="expert-page expert-settings">
+        <NetworkSettings />
+        <ExpertNav links={[["expert-system", t.expert.system], ["expert-watchdog", t.expert.watchdog],
+          ["expert-updates", t.expert.updates], ["expert-theme", t.expert.appearance], ["expert-apps", t.expert.apps]]}/>
         {/* System & Engine Section */}
-        <div className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 0 } as React.CSSProperties}>
+        <div id="expert-system" tabIndex={-1} className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 0 } as React.CSSProperties}>
           <div className="border-b border-line pb-3">
             <h3 className="t-section-title">
               <Shield className="h-4 w-4 text-accent" />
@@ -646,7 +663,7 @@ engineDebug,
             </h3>
           </div>
 
-          <div className="space-y-2.5">
+          <div className="expert-options space-y-2.5">
             {/* Autostart Card */}
             <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-panel border border-line bg-cardin p-3.5">
               <div className="space-y-1">
@@ -655,16 +672,19 @@ engineDebug,
                   <span className="text-xs font-semibold text-ink">{t.settingsTab.autostartTitle}</span>
                   <span
                     className={`rounded-chip px-1.5 py-0.5 text-[10px] font-medium ${
-                      isAutostart
+                      autostart?.enabled && autostart.launcher_available
                         ? "bg-accent-wash text-accent-soft border border-accent-line"
                         : "bg-hovert text-ink4"
                     }`}
                   >
-                    {isAutostart ? t.settingsTab.autostartOn : t.settingsTab.autostartOff}
+                    {isTogglingAutostart ? t.diagnostics.checking : !autostart?.launcher_available ? '—'
+                      : autostart.enabled ? t.settingsTab.autostartOn : t.settingsTab.autostartOff}
                   </span>
                 </div>
                 <p className="text-[11px] text-ink4 max-w-lg leading-relaxed">
-                  {t.settingsTab.autostartDesc}
+                  {!autostart ? (isTogglingAutostart ? t.diagnostics.checking : t.header.autostartUnverified)
+                    : !autostart.launcher_available ? t.header.autostartMissing
+                    : autostart.requires_confirmation ? t.header.autostartPrompt : t.settingsTab.autostartDesc}
                 </p>
               </div>
 
@@ -673,7 +693,7 @@ engineDebug,
                 onClick={onToggleAutostart}
                 disabled={isTogglingAutostart}
                 className={`flex items-center justify-center gap-2 rounded-control px-3.5 py-2 text-xs font-semibold transition-all cursor-pointer disabled:opacity-50 shrink-0 ${
-                  isAutostart
+                  autostart?.enabled
                     ? "bg-accent-wash hover:bg-accent-wash text-accent-soft border border-accent-line"
                     : "bg-hovert hover:bg-hovert text-ink2 border border-line"
                 }`}
@@ -683,7 +703,8 @@ engineDebug,
                 ) : (
                   <Rocket className="h-3.5 w-3.5 text-accent" />
                 )}
-                <span>{isAutostart ? t.settingsTab.autostartDisable : t.settingsTab.autostartEnable}</span>
+                <span>{autostart?.enabled ? t.settingsTab.autostartDisable
+                  : autostart?.launcher_available ? t.settingsTab.autostartEnable : t.header.autostartRetry}</span>
               </button>
             </div>
 
@@ -867,7 +888,7 @@ engineDebug,
             </div>
 
             {/* Strategy Watchdog Card */}
-            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-panel border border-line bg-cardin p-3.5">
+            <div id="expert-watchdog" tabIndex={-1} className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 rounded-panel border border-line bg-cardin p-3.5">
               <div className="space-y-1">
                 <div className="flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-accent" />
@@ -885,6 +906,7 @@ engineDebug,
                 <p className="text-[11px] text-ink4 max-w-lg leading-relaxed">
                   {t.settingsTab.watchdogDesc}
                 </p>
+                {watchdogOn && network?.economy && <p className="text-[11px] text-accent">{t.network.watchdogPaused}</p>}
                 <label className="flex items-center gap-2 pt-1 text-[11px] text-ink4">
                   <span>{t.settingsTab.watchdogIntervalLabel}</span>
                   <select
@@ -1088,7 +1110,7 @@ engineDebug,
             </div>
 
             {/* Application Updates Subsection */}
-            <div className="flex items-center gap-2 pt-2">
+            <div id="expert-updates" tabIndex={-1} className="flex items-center gap-2 pt-2">
               <ArrowDownToLine className="h-4 w-4 text-accent" />
               <span className="text-xs font-semibold text-ink">{t.update.sectionTitle}</span>
             </div>
@@ -1202,7 +1224,7 @@ engineDebug,
         </div>
 
         {/* Language Selection Card */}
-        <div className="t-card p-5 space-y-3 stagger-item" style={{ "--stagger-i": 2 } as React.CSSProperties}>
+        <div id="expert-theme" tabIndex={-1} className="t-card p-5 space-y-3 stagger-item" style={{ "--stagger-i": 2 } as React.CSSProperties}>
           <div className="border-b border-line pb-3">
             <h3 className="t-section-title">
               <Globe className="h-4 w-4 text-accent" />
@@ -1231,6 +1253,8 @@ engineDebug,
             })}
           </div>
         </div>
+
+        <ThemePicker className="stagger-item" />
 
         {/* Accent Color Card */}
         <div className="t-card p-5 space-y-3 stagger-item" style={{ "--stagger-i": 2 } as React.CSSProperties}>
@@ -1283,17 +1307,17 @@ engineDebug,
               value={customDraft ?? currentAccentFill(accentColor)}
               onChange={(e) => handleCustomColorChange(e.target.value)}
               onBlur={() => flushCustomAccentSave()}
-              className="h-7 w-10 shrink-0 cursor-pointer rounded-control border border-line bg-transparent p-0.5"
+              className="accent-picker h-7 w-10 shrink-0 cursor-pointer rounded-control"
             />
             <span className="font-medium">{t.settingsTab.accentCustom}</span>
           </label>
         </div>
 
         {/* Per-app split tunneling */}
-        <div className="t-card p-5 space-y-3 stagger-item" style={{ "--stagger-i": 3 } as React.CSSProperties}>
+        <div id="expert-apps" tabIndex={-1} className="t-card p-5 space-y-3 stagger-item" style={{ "--stagger-i": 3 } as React.CSSProperties}>
           <div className="flex items-center justify-between">
             <div className="flex items-center gap-3">
-              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-panel bg-accent-wash border border-accent-line text-accent">
+              <div className="flex h-5 w-5 shrink-0 items-center justify-center text-ink4">
                 <AppWindow className="h-4 w-4" />
               </div>
               <div>
@@ -1309,7 +1333,9 @@ engineDebug,
             </button>
           </div>
         </div>
-        <AppSplitModal isOpen={isAppSplitOpen} onClose={() => setIsAppSplitOpen(false)} />
+        {isAppSplitOpen && <React.Suspense fallback={null}>
+          <AppSplitModal isOpen onClose={() => setIsAppSplitOpen(false)} />
+        </React.Suspense>}
 
         {/* Security & Warning Against Fakes */}
         <div className="rounded-card border border-warnline bg-warnwash p-4 space-y-2 stagger-item" style={{ "--stagger-i": 3 } as React.CSSProperties}>

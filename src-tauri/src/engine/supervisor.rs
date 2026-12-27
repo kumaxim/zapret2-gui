@@ -19,21 +19,21 @@ use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
 use crate::engine::events::{EventSink, SinkSlot};
 use std::sync::atomic::{AtomicBool, Ordering};
-use tokio::io::{AsyncBufReadExt, BufReader};
+use tokio::io::BufReader;
 use tokio::sync::mpsc::{channel, unbounded_channel, Receiver, Sender, UnboundedReceiver, UnboundedSender};
-use tokio::time::interval;
+use tokio::sync::oneshot;
 
-use crate::engine::logger::FileLogger;
-use crate::engine::probes::DiagnosticsService;
+use crate::engine::logger::{bounded_message, read_engine_line, FileLogger};
 use crate::platform::job_object::JobObject;
+use crate::platform::settings::AppSettings;
 use crate::platform::process::{
     cleanup_windivert_driver, discover_strategies, kill_stray_winws2_processes, resolve_binaries,
     spawn_process, spawn_winws2, stop_winws2_gracefully, ProcessError, SupervisedProcess,
-    ZapretBinaries,
+    LuaStrategy, ZapretBinaries,
 };
 
-/// Maximum log capacity in RAM to ensure memory consumption stays well below 20 MB.
-const MAX_LOG_CAPACITY: usize = 1_000;
+/// At most 1,000 messages of up to 8 KiB each in the ring.
+pub(crate) const MAX_LOG_CAPACITY: usize = 1_000;
 
 /// Auto-hostlist file name inside the user lists directory. One file
 /// shared by every strategy: what was learned about the user's
@@ -54,17 +54,37 @@ pub(crate) const AUTO_HOSTLIST_HEADER: &str = "# zapret2-gui: сайты, кот
 pub(crate) const AUTO_HOSTLIST_HEADER: &str = "# zapret2-gui: сайты, которые программа сама добавила в обход.\n# Движок дописывает сюда домены, похожие на заблокированные, чтобы дальше открывать их через обход.\n# Строки можно удалять: удалённый отсюда домен программа заносит в исключения и больше не добавляет.\n";
 
 /// List paths for the auto-hostlist gating of the Lua branch
-/// (branch 4), resolved by the caller exactly like the static lists
-/// it mirrors; `auto_path` is the one absolute path (the engine
+/// (branch 4). `auto_path` is the one absolute path (the engine
 /// writes to the file, so it must land in the user lists directory,
 /// never in the bundled bin/lists copy).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AutoLists {
+    pub auto_path: String,
+}
+
+/// List paths for the Lua branch (branch 4) that are NOT part of the
+/// auto-hostlist feature, i.e. everything the presets need whether or
+/// not that feature is on.
+///
+/// `general`/`general_user` are the include lists. They are used by the
+/// TCP section only as part of the auto gate, but the QUIC section uses
+/// them unconditionally: that section is gated by the same lists at all
+/// times, because otherwise it fakes every QUIC Initial on the machine.
+///
+/// The `*_exclude` lists are the exclusions. They are NOT part of the
+/// gate either: the gate decides WHICH hosts get desync at all, while
+/// these lists keep desync off hosts that are known to break with it
+/// (Steam downloads, NVIDIA, Visual Studio caches) and off
+/// local/private address space. Every TCP and QUIC section carries them
+/// unconditionally, with or without the auto gate.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PresetLists {
     pub general: String,
     pub general_user: String,
-    pub exclude: String,
-    pub exclude_user: String,
-    pub auto_path: String,
+    pub host_exclude: String,
+    pub host_exclude_user: String,
+    pub ipset_exclude: String,
+    pub ipset_exclude_user: String,
 }
 
 /// Absolute, slash-normalized path of the auto-hostlist inside the
@@ -283,6 +303,15 @@ pub struct LogEntry {
     pub timestamp: u64,
     pub level: String, // "stdout", "stderr", "info", "warn", "error"
     pub message: String,
+    /// Assigned by the ring's sole writer, shared by snapshots and live events.
+    #[serde(default)]
+    pub sequence: Option<u64>,
+}
+
+#[derive(Debug)]
+enum LogCommand {
+    Line(LogEntry),
+    Clear(oneshot::Sender<u64>),
 }
 
 /// Snapshot of the supervisor status for UI rendering.
@@ -352,6 +381,15 @@ impl Default for AppSplitLaunchState {
     }
 }
 
+/// A temporary measurement (including its recovery retry) must never
+/// replace the user's saved choice for the tray or the next logon.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StartMode {
+    User,
+    Probe,
+    Recovery,
+}
+
 /// The main Supervisor managing the WinDivert and winws2 lifecycle.
 pub struct Supervisor {
     /// Serializes start()/stop() so they can never interleave: a stop() racing
@@ -371,14 +409,12 @@ pub struct Supervisor {
     start_time: Arc<RwLock<Option<Instant>>>,
 
     job_object: Arc<JobObject>,
-    diagnostics: Arc<DiagnosticsService>,
 
     ring_buffer: Arc<Mutex<VecDeque<LogEntry>>>,
-    log_tx: Sender<LogEntry>,
+    log_tx: Sender<LogCommand>,
     file_logger: Arc<FileLogger>,
 
     sink: SinkSlot,
-    probes_started: Arc<AtomicBool>,
 
     /// Last fatal engine error code surfaced to the UI, e.g. "windivert_conflict".
     /// Cleared on every start attempt; set by the monitor task when the child
@@ -393,18 +429,11 @@ pub struct Supervisor {
     /// (flagship, custom args) or nothing was launched. Reset in the
     /// same places as app_split_launch.
     split_tunnel_launch: Arc<RwLock<Option<String>>>,
-    /// Set by the stderr reader when the child reports a WinDivert open-filter
-    /// failure; reset on every start attempt. Read by the monitor task.
-    windivert_open_error: Arc<AtomicBool>,
-    /// Set by the stderr reader when the open-filter failure is
-    /// FWP_E_IN_USE (the driver registration is blocked, e.g. by a running
-    /// game's anti-cheat); reset on every start attempt. The monitor task
-    /// skips the recovery restart for this mode: retrying cannot help while
-    /// the blocker stays active.
-    windivert_in_use_error: Arc<AtomicBool>,
+    /// Unlike the user request generation, only changes on a real spawn.
+    launch_id: std::sync::atomic::AtomicU64,
     /// Whether the one-shot WinDivert recovery restart already ran for the
     /// current user-initiated start. Re-armed by user starts only, after the
-    /// early-return checks in start_inner; never by the recovery restart
+    /// early-return checks in start_locked; never by the recovery restart
     /// itself, so recovery cannot loop.
     windivert_recovery_done: Arc<AtomicBool>,
     /// Parameters of the last start attempt, so the recovery restart can
@@ -426,11 +455,10 @@ impl Supervisor {
     /// Initializes a new supervisor instance with Windows Job Object and micro-batching worker.
     pub fn new() -> Result<Self, ProcessError> {
         let job_object = Arc::new(JobObject::create()?);
-        let diagnostics = Arc::new(DiagnosticsService::new());
         let ring_buffer = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_CAPACITY)));
         let file_logger = Arc::new(FileLogger::new());
 
-        let (log_tx, log_rx) = channel::<LogEntry>(2_000);
+        let (log_tx, log_rx) = channel(2_000);
         let (recovery_tx, recovery_rx) = unbounded_channel::<(u64, Option<String>, Option<Vec<String>>)>();
 
         let supervisor = Self {
@@ -444,17 +472,14 @@ impl Supervisor {
             binary_path: Arc::new(RwLock::new(None)),
             start_time: Arc::new(RwLock::new(None)),
             job_object,
-            diagnostics,
             ring_buffer,
             log_tx,
             file_logger: file_logger.clone(),
             sink: SinkSlot::new(),
-            probes_started: Arc::new(AtomicBool::new(false)),
             last_engine_error: Arc::new(RwLock::new(None)),
             app_split_launch: Arc::new(RwLock::new(AppSplitLaunchState::default())),
             split_tunnel_launch: Arc::new(RwLock::new(None)),
-            windivert_open_error: Arc::new(AtomicBool::new(false)),
-            windivert_in_use_error: Arc::new(AtomicBool::new(false)),
+            launch_id: std::sync::atomic::AtomicU64::new(0),
             windivert_recovery_done: Arc::new(AtomicBool::new(false)),
             last_start_params: Arc::new(RwLock::new((None, None))),
             generation: Arc::new(RwLock::new(0)),
@@ -466,16 +491,7 @@ impl Supervisor {
         // Spawn high-throughput micro-batching engine
         supervisor.spawn_micro_batching_worker(log_rx);
 
-        // Periodically flush OS-buffered log data to disk (file writes are buffered,
-        // not flushed per line — see FileLogger).
-        let file_logger_flush = file_logger.clone();
-        tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_secs(5));
-            loop {
-                ticker.tick().await;
-                file_logger_flush.flush();
-            }
-        });
+        file_logger.spawn_flush_worker();
 
         supervisor.log("info", "zapret2 v1.0.9 initialized. WinDivert and WFP subsystem ready.");
         supervisor.log("info", "Ready to start DPI bypass. Select a strategy to begin.");
@@ -483,75 +499,66 @@ impl Supervisor {
         Ok(supervisor)
     }
 
-    /// Installs the UI event sink. The background network probe loop is started
-    /// exactly once, on the first call; it always emits through the *current*
-    /// sink so the destination can be swapped at runtime.
+    /// The desktop owns the diagnostic loop, even when the service runs the engine.
     pub fn set_event_sink(&self, sink: Arc<dyn EventSink>) {
         self.sink.set(sink);
-
-        if !self.probes_started.swap(true, Ordering::SeqCst) {
-            let slot = self.sink.clone();
-            self.diagnostics.clone().start_polling_loop(move |report| {
-                slot.emit_probe_update(&report);
-            });
-        }
     }
 
-    /// Spawns the dedicated Tokio micro-batching worker running every 150 ms.
-    fn spawn_micro_batching_worker(&self, mut log_rx: Receiver<LogEntry>) {
-        let ring_buffer = self.ring_buffer.clone();
-        let sink = self.sink.clone();
+    fn spawn_micro_batching_worker(&self, log_rx: Receiver<LogCommand>) {
+        tokio::spawn(Self::run_log_worker(log_rx, self.ring_buffer.clone(), self.sink.clone()));
+    }
 
-        tokio::spawn(async move {
-            let mut ticker = interval(Duration::from_millis(BATCH_FLUSH_INTERVAL_MS));
-            let mut pending_batch: Vec<LogEntry> = Vec::new();
-
+    // One ordered queue for appends and clears. A clear discards even the
+    // partially collected batch and acknowledges only after the ring is empty.
+    async fn run_log_worker(
+        mut rx: Receiver<LogCommand>, ring: Arc<Mutex<VecDeque<LogEntry>>>, sink: SinkSlot,
+    ) {
+        let mut batch = Vec::with_capacity(100);
+        // Start a new range on service restart. Unix microseconds fit exactly in JS.
+        let mut sequence = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_micros() as u64;
+        while let Some(first) = rx.recv().await {
+            let deadline = tokio::time::sleep(Duration::from_millis(BATCH_FLUSH_INTERVAL_MS));
+            tokio::pin!(deadline);
+            let mut command = first;
             loop {
-                tokio::select! {
-                    _ = ticker.tick() => {
-                        if !pending_batch.is_empty() {
-                            let batch_to_emit = std::mem::take(&mut pending_batch);
-
-                            // Append to in-memory Ring Buffer
-                            {
-                                let mut buffer = ring_buffer.lock();
-                                for entry in &batch_to_emit {
-                                    if buffer.len() >= MAX_LOG_CAPACITY {
-                                        buffer.pop_front();
-                                    }
-                                    buffer.push_back(entry.clone());
-                                }
-                            }
-
-                            // Emit batch to the installed sink
-                            sink.emit_log_batch(&batch_to_emit);
-                        }
+                match command {
+                    LogCommand::Clear(done) => {
+                        batch.clear();
+                        ring.lock().clear();
+                        sink.emit_logs_cleared(sequence);
+                        let _ = done.send(sequence);
+                        break;
                     }
-                    entry = log_rx.recv() => {
-                        match entry {
-                            Some(entry) => {
-                                pending_batch.push(entry);
-                                // If batch is getting large, flush early to prevent memory spike
-                                if pending_batch.len() >= 100 {
-                                    let batch_to_emit = std::mem::take(&mut pending_batch);
-                                    {
-                                        let mut buffer = ring_buffer.lock();
-                                        for e in &batch_to_emit {
-                                            if buffer.len() >= MAX_LOG_CAPACITY {
-                                                buffer.pop_front();
-                                            }
-                                            buffer.push_back(e.clone());
-                                        }
-                                    }
-                                    sink.emit_log_batch(&batch_to_emit);
-                                }
-                            }
-                            None => break,
-                        }
+                    LogCommand::Line(mut entry) => {
+                        sequence += 1;
+                        entry.sequence = Some(sequence);
+                        batch.push(entry);
                     }
                 }
+                if batch.len() == 100 { break; }
+                command = tokio::select! {
+                    biased;
+                    _ = &mut deadline => break,
+                    next = rx.recv() => match next { Some(next) => next, None => break },
+                };
             }
-        });
+            if batch.is_empty() { continue; }
+            let listener = {
+                let mut buffer = ring.lock();
+                let overflow = (buffer.len() + batch.len()).saturating_sub(MAX_LOG_CAPACITY);
+                buffer.drain(..overflow);
+                // Check while holding the ring lock. A listener that registers
+                // just after this check must see this batch in its snapshot.
+                let Some(listener) = sink.log_listener() else {
+                    buffer.extend(batch.drain(..));
+                    continue;
+                };
+                buffer.extend(batch.iter().cloned());
+                listener
+            };
+            listener.emit_log_batch(&batch);
+            batch.clear();
+        }
     }
 
     /// Emits a structured log event into the supervisor pipeline.
@@ -566,10 +573,11 @@ impl Supervisor {
         let entry = LogEntry {
             timestamp: now,
             level: level.to_string(),
-            message: message.to_string(),
+            message: bounded_message(message),
+            sequence: None,
         };
 
-        let _ = self.log_tx.try_send(entry);
+        let _ = self.log_tx.try_send(LogCommand::Line(entry));
     }
 
     /// Opens the logs folder in Windows Explorer. Returns the opened path
@@ -605,7 +613,7 @@ impl Supervisor {
         let app_split_configured_mode = Some(
             format!(
                 "{:?}",
-                crate::platform::settings::load_settings().app_split_mode
+                crate::platform::settings::settings_snapshot().app_split_mode
             )
             .to_lowercase(),
         );
@@ -650,20 +658,17 @@ impl Supervisor {
         }
     }
 
-    /// Retrieves all buffered log entries currently stored in the ring buffer.
-    pub fn get_all_logs(&self) -> Vec<LogEntry> {
-        self.ring_buffer.lock().iter().cloned().collect()
-    }
-
-    /// Retrieves the shared diagnostics service.
-    pub fn diagnostics(&self) -> Arc<DiagnosticsService> {
-        self.diagnostics.clone()
+    /// Clone only the requested tail, in chronological order.
+    pub fn recent_logs(&self, limit: usize) -> Vec<LogEntry> {
+        let buffer = self.ring_buffer.lock();
+        buffer.range(buffer.len().saturating_sub(limit)..).cloned().collect()
     }
 
     /// Clears the log ring buffer.
-    pub fn clear_logs(&self) {
-        self.ring_buffer.lock().clear();
-        self.sink.emit_logs_cleared();
+    pub async fn clear_logs(&self) -> Result<u64, String> {
+        let (done, cleared) = oneshot::channel();
+        self.log_tx.send(LogCommand::Clear(done)).await.map_err(|_| "log worker stopped")?;
+        cleared.await.map_err(|_| "log worker stopped".to_owned())
     }
 
     /// User-initiated start (UI, tray, autostart). Bumps the generation and
@@ -674,6 +679,19 @@ impl Supervisor {
         strategy_id: Option<String>,
         custom_args: Option<Vec<String>>,
     ) -> Result<(), ProcessError> {
+        self.request_start(strategy_id, custom_args, StartMode::User).await
+    }
+
+    pub async fn start_probe(self: Arc<Self>, id: String) -> Result<(), ProcessError> {
+        self.request_start(Some(id), None, StartMode::Probe).await
+    }
+
+    async fn request_start(
+        self: Arc<Self>,
+        strategy_id: Option<String>,
+        custom_args: Option<Vec<String>>,
+        mode: StartMode,
+    ) -> Result<(), ProcessError> {
         *self.generation.write() += 1;
         // The recovery worker is spawned once, on the first user start. It
         // owns the restart path so the monitor never awaits a restart itself.
@@ -682,12 +700,15 @@ impl Supervisor {
             .swap(true, Ordering::SeqCst)
         {
             if let Some(rx) = self.recovery_rx.lock().take() {
-                let worker = self.clone();
+                // The supervisor owns the sender. Holding it across recv would
+                // keep both ends of the channel alive after migration to svc.
+                let owner = Arc::downgrade(&self);
                 tokio::spawn(async move {
                     let mut rx = rx;
                     while let Some((generation, strategy_id, custom_args)) =
                         rx.recv().await
                     {
+                        let Some(worker) = owner.upgrade() else { break };
                         // Hold the lifecycle lock for the whole cleanup and
                         // restart: a user start/stop can only bump the
                         // generation (before blocking on this lock) or run
@@ -711,7 +732,7 @@ impl Supervisor {
                         // under the lock, and every spawn stores its child
                         // under this same lock, so exclude=None is safe.
                         let _ = kill_stray_winws2_processes(None);
-                        cleanup_windivert_driver().await;
+                        let _ = cleanup_windivert_driver().await;
                         if *worker.generation.read() != generation {
                             continue;
                         }
@@ -720,7 +741,7 @@ impl Supervisor {
                         }
                         if let Err(e) = worker
                             .clone()
-                            .start_locked(strategy_id, custom_args, false, &guard)
+                            .start_locked(strategy_id, custom_args, StartMode::Recovery, &guard)
                             .await
                         {
                             worker.log(
@@ -740,43 +761,18 @@ impl Supervisor {
                 });
             }
         }
-        self.start_inner(strategy_id, custom_args, true).await
-    }
-
-    /// Shared start sequence used by user starts and by the WinDivert
-    /// recovery restart. `reset_recovery` re-arms the one-shot recovery
-    /// allowance; it is true only for user starts and only after the
-    /// early-return checks, so a no-op start (already running the same
-    /// strategy) does not re-arm it and the recovery restart itself never
-    /// re-arms it, which would loop forever.
-    ///
-    /// The lifecycle lock is held for the whole start sequence so a
-    /// concurrent stop() cannot observe a half-initialized engine (see 1.1).
-    /// It is acquired here, and the body lives in start_locked so the
-    /// recovery worker can hold the same lock across its cleanup and restart
-    /// without deadlocking on a re-acquire.
-    async fn start_inner(
-        self: Arc<Self>,
-        strategy_id: Option<String>,
-        custom_args: Option<Vec<String>>,
-        reset_recovery: bool,
-    ) -> Result<(), ProcessError> {
-        // Clone the Arc for the lock: the guard borrows from it, and `self`
-        // must still move into start_locked, so the guard cannot borrow
-        // from `self` directly.
-        let this = self.clone();
-        let guard = this.lifecycle.lock().await;
-        self.start_locked(strategy_id, custom_args, reset_recovery, &guard)
+        let guard = self.lifecycle.lock().await;
+        self.clone().start_locked(strategy_id, custom_args, mode, &guard)
             .await
     }
 
-    /// Start body, run with the lifecycle lock already held (see start_inner).
+    /// Start body, run with the lifecycle lock already held (see request_start).
     /// Must never acquire the lifecycle lock itself.
     async fn start_locked(
         self: Arc<Self>,
         strategy_id: Option<String>,
         custom_args: Option<Vec<String>>,
-        reset_recovery: bool,
+        mode: StartMode,
         _guard: &tokio::sync::MutexGuard<'_, ()>,
     ) -> Result<(), ProcessError> {
         // SECURITY (M-1): fail-closed privilege gate lives INSIDE the start
@@ -816,12 +812,9 @@ impl Supervisor {
         // mutation, so a rejected start leaves a running engine untouched.
         // The None path (tray/autostart/first run) keeps its compatibility
         // fallback below, with logging.
+        let strategies = discover_strategies()?;
         if let Some(ref id) = strategy_id {
-            let discovered = match crate::platform::process::discover_strategies() {
-                Ok(list) => list,
-                Err(e) => return Err(e),
-            };
-            if !discovered.iter().any(|s| &s.id == id) {
+            if !strategies.iter().any(|s| &s.id == id) {
                 let msg = format!("Неизвестная стратегия: {}", id);
                 self.log(
                     "error",
@@ -831,16 +824,6 @@ impl Supervisor {
             }
         }
 
-        // Fresh attempt: forget any previous engine error and any stale
-        // WinDivert signature, and remember the params for a possible
-        // recovery restart.
-        self.windivert_open_error
-            .store(false, Ordering::SeqCst);
-        self.windivert_in_use_error
-            .store(false, Ordering::SeqCst);
-        *self.last_engine_error.write() = None;
-        *self.last_start_params.write() = (strategy_id.clone(), custom_args.clone());
-
         // Support seamless strategy switching or fresh start
         {
             let mut state = self.state.write();
@@ -849,8 +832,16 @@ impl Supervisor {
             }
             if *state == SupervisorState::Running {
                 let active = self.active_strategy.read().clone();
-                let requested = strategy_id.clone().unwrap_or_else(|| "flowseal-alt".into());
-                if active.as_deref() == Some(&requested) && custom_args.is_none() {
+                let requested = strategy_id.clone().or_else(|| {
+                    crate::platform::settings::settings_snapshot().last_strategy_id.clone()
+                }).unwrap_or_else(|| "flowseal-alt".into());
+                if active.as_deref() == Some(&requested) && custom_args.is_none()
+                    && !self.active_custom_args.load(Ordering::SeqCst) {
+                    // The user can explicitly select the currently probed preset.
+                    drop(state);
+                    if mode == StartMode::User {
+                        self.remember_strategy(requested);
+                    }
                     return Ok(());
                 }
                 *state = SupervisorState::Starting;
@@ -863,12 +854,14 @@ impl Supervisor {
         // forget the old custom-args flag now, so a failed attempt
         // cannot keep advertising a custom run. It is set again on
         // successful spawn below, from custom_args.is_some().
+        *self.last_engine_error.write() = None;
+        *self.last_start_params.write() = (strategy_id.clone(), custom_args.clone());
         self.active_custom_args.store(false, Ordering::SeqCst);
         let is_custom_args = custom_args.is_some();
 
         // A real start attempt (not a no-op early return above) re-arms the
         // one-shot WinDivert recovery allowance, and only for user starts.
-        if reset_recovery {
+        if mode != StartMode::Recovery {
             self.windivert_recovery_done
                 .store(false, Ordering::SeqCst);
         }
@@ -949,7 +942,6 @@ impl Supervisor {
         }
 
         // Determine target strategy & engine
-        let strategies = discover_strategies().unwrap_or_default();
         let target_strat = if let Some(ref id) = strategy_id {
             strategies.iter().find(|s| &s.id == id).cloned()
         } else {
@@ -958,7 +950,7 @@ impl Supervisor {
             // retired preset) still falls back to the default, but loudly:
             // this is the only substitution left, and it is logged both
             // to stderr and to the engine log.
-            let last_id = crate::platform::settings::load_settings().last_strategy_id;
+            let last_id = crate::platform::settings::settings_snapshot().last_strategy_id.clone();
             let from_last = last_id
                 .as_ref()
                 .and_then(|lid| strategies.iter().find(|s| s.id == *lid).cloned());
@@ -980,11 +972,7 @@ impl Supervisor {
                 .or_else(|| strategies.first().cloned())
         };
 
-        // Hardening: an explicitly requested id must never silently fall
-        // through to the default here (e.g. if the strategy vanished
-        // between the pre-check above and this second discovery). The
-        // pre-check rejects unknown ids; this closes the remaining race
-        // window before last_strategy_id is overwritten below.
+        // Never silently substitute another preset for an explicit id.
         if strategy_id.is_some() && target_strat.is_none() {
             #[cfg(target_os = "linux")]
             if stopped_previous_engine {
@@ -1000,12 +988,6 @@ impl Supervisor {
             .as_ref()
             .map(|s| s.id.clone())
             .unwrap_or_else(|| "flowseal-alt".into());
-
-        // Remember last used strategy in settings (serialized vs. concurrent
-        // mutations — see platform::settings::update_settings, L-4).
-        let _ = crate::platform::settings::update_settings(|s| {
-            s.last_strategy_id = Some(active_id.clone());
-        });
 
         let use_winws1 = target_strat.as_ref().map_or(false, |s| s.engine == "winws");
         let mut target_exe = if use_winws1 {
@@ -1047,7 +1029,7 @@ impl Supervisor {
         // even accept, and a missing split binary is a normal pre-fork
         // state, not a start failure. Every branch is logged, so the
         // engine log alone explains which binary runs and why.
-        let split_settings = crate::platform::settings::load_settings();
+        let split_settings = crate::platform::settings::settings_snapshot();
         let split_mode_str = format!("{:?}", split_settings.app_split_mode).to_lowercase();
         let mut split_launch = AppSplitLaunchState {
             applied_mode: None,
@@ -1130,12 +1112,7 @@ impl Supervisor {
         {
             None
         } else {
-            Some(
-                Self::split_tunnel_mode_str(
-                    crate::platform::settings::load_settings().split_tunnel_mode,
-                )
-                .to_string(),
-            )
+            Some(Self::split_tunnel_mode_str(split_settings.split_tunnel_mode).to_string())
         };
         *self.split_tunnel_launch.write() = tunnel_applied;
 
@@ -1166,7 +1143,7 @@ impl Supervisor {
 
         // 3. Assemble command-line arguments (reset state on failure: the engine
         // is not Starting anymore, it failed to start)
-        let args = match self.build_arguments(&binaries, Some(&active_id), custom_args) {
+        let args = match self.build_arguments(&binaries, &active_id, custom_args, &strategies, &split_settings) {
             Ok(args) => args,
             Err(e) => {
                 self.log("error", &format!("Failed to build engine arguments: {}", e));
@@ -1328,7 +1305,7 @@ impl Supervisor {
                     &format!("Direct launch encountered contention ({}), executing driver cleanup retry...", first_err),
                 );
                 let _ = kill_stray_winws2_processes(None);
-                cleanup_windivert_driver().await;
+                let _ = cleanup_windivert_driver().await;
 
                 match spawn_process(
                     &target_exe,
@@ -1359,7 +1336,7 @@ impl Supervisor {
         // while the UI reports "stopped".
         *self.active_child.lock() = Some(child);
         *self.active_pid.write() = Some(pid);
-        *self.active_strategy.write() = Some(active_id);
+        *self.active_strategy.write() = Some(active_id.clone());
         self.active_custom_args
             .store(is_custom_args, Ordering::SeqCst);
         *self.start_time.write() = Some(Instant::now());
@@ -1376,30 +1353,36 @@ impl Supervisor {
         let file_logger_stdout = self.file_logger.clone();
         if let Some(stdout_stream) = stdout {
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stdout_stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stdout_stream);
+                let mut scratch = Vec::new();
+                while let Ok(Some(line)) = read_engine_line(&mut reader, &mut scratch).await {
                     file_logger_stdout.write_entry("ENGINE", &line);
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let _ = log_tx_stdout.try_send(LogEntry {
+                    let _ = log_tx_stdout.try_send(LogCommand::Line(LogEntry {
                         timestamp: now,
                         level: "stdout".into(),
                         message: line,
-                    });
+                        sequence: None,
+                    }));
                 }
             });
         }
 
         let log_tx_stderr = self.log_tx.clone();
         let file_logger_stderr = self.file_logger.clone();
-        let windivert_open_error = self.windivert_open_error.clone();
-        let windivert_in_use_error = self.windivert_in_use_error.clone();
+        // Late stderr from a terminated child must never affect its successor.
+        let open_error = Arc::new(AtomicBool::new(false));
+        let in_use_error = Arc::new(AtomicBool::new(false));
+        let windivert_open_error = open_error.clone();
+        let windivert_in_use_error = in_use_error.clone();
         if let Some(stderr_stream) = stderr {
             tokio::spawn(async move {
-                let mut reader = BufReader::new(stderr_stream).lines();
-                while let Ok(Some(line)) = reader.next_line().await {
+                let mut reader = BufReader::new(stderr_stream);
+                let mut scratch = Vec::new();
+                while let Ok(Some(line)) = read_engine_line(&mut reader, &mut scratch).await {
                     // WinDivert open-filter failure: the driver could not be
                     // opened (held by another bypass tool, or its service
                     // registration is broken). The monitor task pairs this
@@ -1421,23 +1404,32 @@ impl Supervisor {
                         .duration_since(UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_secs();
-                    let _ = log_tx_stderr.try_send(LogEntry {
+                    let _ = log_tx_stderr.try_send(LogCommand::Line(LogEntry {
                         timestamp: now,
                         level: "stderr".into(),
                         message: line,
-                    });
+                        sequence: None,
+                    }));
                 }
             });
         }
 
         // 6. Spawn monitor task for process exit (reads the child via active_child)
+        let launch_id = self.launch_id.fetch_add(1, Ordering::SeqCst) + 1;
+        #[cfg(target_os = "windows")]
+        let monkey_mode = binaries.monkey_mode;
         let supervisor_clone = self.clone();
         tokio::spawn(async move {
             // The guard must not live across any await below: it is not Send,
             // so exit handling runs after the loop, outside the guard's scope.
-            let mut exited_status = None;
+            let _exit_guard;
+            let exited_status;
             loop {
                 tokio::time::sleep(Duration::from_millis(500)).await;
+                let guard = supervisor_clone.lifecycle.lock().await;
+                if supervisor_clone.launch_id.load(Ordering::SeqCst) != launch_id {
+                    return;
+                }
                 let mut child_guard = supervisor_clone.active_child.lock();
                 if let Some(child) = child_guard.as_mut() {
                     match child.try_wait() {
@@ -1448,18 +1440,19 @@ impl Supervisor {
                             );
                             *child_guard = None;
                             drop(child_guard);
+                            _exit_guard = guard;
                             exited_status = Some(status);
                             break;
                         }
                         Ok(None) => {}
                         Err(e) => {
                             supervisor_clone.log("error", &format!("Error checking process status: {}", e));
-                            *child_guard = None;
-                            break;
+                            // Keep ownership so stop() can still terminate the child.
+                            continue;
                         }
                     }
                 } else {
-                    break;
+                    return;
                 }
             }
 
@@ -1500,30 +1493,19 @@ impl Supervisor {
                 //   "referenced by other objects" text) is different: the
                 //   driver loaded, but a running game's anti-cheat blocks
                 //   its WFP registration, and retrying cannot help.
-                // - Any other code (177 today: the driver SERVICE cannot
-                //   start at all — disabled, or its binary path points at a
-                //   deleted folder): restarting changes nothing, the
-                //   registration has to be repaired (see platform::windivert).
-                //   The signature is specific enough that a future winws2
-                //   changing its exit code still lands on the repair banner;
-                //   the repair re-diagnoses first and returns
-                //   nothing_to_repair when the service is actually healthy.
+                // - Other codes (including 177) need a service check before
+                //   offering repair. The signature alone is inconclusive.
                 // The stderr reader drains the pipes asynchronously, so give
                 // it a short grace period before deciding. The flag is
                 // usually already set by the time the monitor notices the
                 // exit, so check it once for free before polling — the poll
                 // itself only runs for the known codes (10/177).
-                let mut windivert_signature = supervisor_clone
-                    .windivert_open_error
-                    .load(Ordering::SeqCst);
+                let mut windivert_signature = open_error.load(Ordering::SeqCst);
                 if !windivert_signature
                     && (status.code() == Some(10) || status.code() == Some(177))
                 {
                     for _ in 0..10 {
-                        if supervisor_clone
-                            .windivert_open_error
-                            .load(Ordering::SeqCst)
-                        {
+                        if open_error.load(Ordering::SeqCst) {
                             windivert_signature = true;
                             break;
                         }
@@ -1533,29 +1515,31 @@ impl Supervisor {
                 let superseded =
                     *supervisor_clone.generation.read() != generation_before;
                 let mut recovery_requested = false;
-                // Any code but 10 with the signature: no recovery restart —
-                // a broken service registration cannot heal by retrying.
-                // Surface the repair banner instead (the GUI offers a
-                // one-click fix).
+                // Only present repair for the two conditions the repair command supports.
                 if windivert_signature
                     && status.code().is_some_and(|c| c != 10)
                     && !superseded
                 {
-                    *supervisor_clone.last_engine_error.write() =
-                        Some("windivert_driver_broken".to_string());
+                    #[cfg(target_os = "windows")]
+                    let repairable = matches!(
+                        crate::platform::windivert::check_windivert_driver_with_mode(monkey_mode).state.as_str(),
+                        "service_disabled" | "stale_path"
+                    );
+                    #[cfg(not(target_os = "windows"))]
+                    let repairable = false;
+                    *supervisor_clone.last_engine_error.write() = Some(if repairable {
+                        "windivert_driver_broken"
+                    } else { "windivert_open_failed" }.to_string());
                     supervisor_clone.log(
                         "error",
                         &format!(
-                            "WinDivert filter open failed (exit code {}): the driver service is disabled or points at a missing file. Use the repair button on the dashboard or run the Auto-Doctor in Diagnostics.",
-                            status.code().unwrap_or(-1),
+                            "WinDivert filter open failed (exit code {}, repairable registration: {})",
+                            status.code().unwrap_or(-1), repairable,
                         ),
                     );
                 }
                 if windivert_signature && status.code() == Some(10) && !superseded {
-                    if supervisor_clone
-                        .windivert_in_use_error
-                        .load(Ordering::SeqCst)
-                    {
+                    if in_use_error.load(Ordering::SeqCst) {
                         // FWP_E_IN_USE: the driver loaded, but registering
                         // its WFP callouts was refused - the known blocker
                         // is a running game's anti-cheat. A recovery
@@ -1612,16 +1596,9 @@ impl Supervisor {
                     }
                 }
 
-                // The detached driver cleanup runs on every death except when
-                // a recovery restart is scheduled (the worker cleans up itself
-                // right before relaunching, and a detached `sc stop` racing
-                // the fresh engine's driver open must not run here) and except
-                // when this death was superseded (a new engine may already be
-                // opening the driver).
+                // Finish cleanup before releasing lifecycle to a new launch.
                 if !recovery_requested && !superseded {
-                    tokio::spawn(async {
-                        cleanup_windivert_driver().await;
-                    });
+                    let _ = cleanup_windivert_driver().await;
                 }
 
                 // A superseded death must not emit Stopped over a fresh
@@ -1632,7 +1609,19 @@ impl Supervisor {
             }
         });
 
+        // Persist only a successfully spawned profile, after readers and monitor are live.
+        if mode == StartMode::User && !is_custom_args {
+            self.remember_strategy(active_id);
+        }
         Ok(())
+    }
+
+    fn remember_strategy(&self, id: String) {
+        if crate::platform::settings::settings_snapshot().last_strategy_id.as_deref() != Some(&id) {
+            if let Err(error) = crate::platform::settings::update_settings(|s| s.last_strategy_id = Some(id)) {
+                self.log("warn", &format!("Could not remember selected strategy: {error}"));
+            }
+        }
     }
 
     /// Stops the bypass engine and releases WinDivert.
@@ -1662,15 +1651,33 @@ impl Supervisor {
         self.log("info", "Initiating shutdown of bypass engine...");
 
         let maybe_child = self.active_child.lock().take();
-        if let Some(mut child) = maybe_child {
-            if let Some(pid_val) = pid {
+        let mut child_to_restore = None;
+        let stop_result = if let Some(mut child) = maybe_child {
+            let result = if let Some(pid_val) = pid {
                 self.log("info", &format!("Executing shutdown protocol on PID {}", pid_val));
-                let _ = stop_winws2_gracefully(&mut child, &self.job_object).await;
+                stop_winws2_gracefully(&mut child, &self.job_object).await
+            } else {
+                Ok(())
+            };
+            if result.is_err() {
+                child_to_restore = Some(child);
             }
+            result
+        } else {
+            Ok(())
+        };
+        if let Some(child) = child_to_restore {
+            *self.active_child.lock() = Some(child);
+        }
+        if let Err(e) = stop_result {
+            self.log("error", &format!("Engine shutdown failed: {e}"));
+            *self.state.write() = SupervisorState::Error;
+            self.emit_state_change(SupervisorState::Error);
+            return Err(e);
         }
 
-        // Clean WinDivert driver service registrations to guarantee clean kernel state
-        cleanup_windivert_driver().await;
+        // Clean WinDivert only after the engine process has exited.
+        let _ = cleanup_windivert_driver().await;
 
         // Linux: remove our nftables table so no queue rules outlive
         // the stopped engine. The rules carry the bypass verdict, so a
@@ -1809,8 +1816,7 @@ impl Supervisor {
         QuicKillSwitch::Injected
     }
 
-    fn build_flowseal_args(preset_id: &str, bin_dir: &Path, lists_dir: &Path) -> Vec<String> {
-        let settings = crate::platform::settings::load_settings();
+    fn build_flowseal_args(preset_id: &str, bin_dir: &Path, lists_dir: &Path, settings: &AppSettings) -> Vec<String> {
         let auto = if settings.auto_hostlist_enabled {
             Some(auto_hostlist_path(lists_dir))
         } else {
@@ -2386,7 +2392,7 @@ impl Supervisor {
     ) -> Vec<String> {
         let mut args: Vec<String> = vec![
             "--wf-tcp-out=80,443,2053,2083,2087,2096,8443".into(),
-            "--wf-udp-out=443,19294-19344,50000-65535".into(),
+            "--wf-udp-out=443,19294-19344,50000-50100".into(),
             "--lua-init=@zapret-lib.lua".into(),
             "--lua-init=@zapret-antidpi.lua".into(),
             "--lua-init=@zapret-auto.lua".into(),
@@ -2396,8 +2402,10 @@ impl Supervisor {
                 args.push(format!("--blob={}:@{}", name, file));
             }
         }
-        for (slug, profile_args) in imported.profiles {
-            args.push(format!("--new={}", slug));
+        for (index, (slug, profile_args)) in imported.profiles.iter().enumerate() {
+            // The first profile already exists. Opening another leaves an empty filter.
+            let header = if index == 0 { "name" } else { "new" };
+            args.push(format!("--{header}={slug}"));
             for arg in *profile_args {
                 if let Some(pos) = arg.find("{L}") {
                     let file = &arg[pos + 3..];
@@ -2429,8 +2437,7 @@ impl Supervisor {
     /// tests can pin both states. bin_dir is passed through for the
     /// list-path resolver (relative "lists/..." when the files sit
     /// next to the engine, absolute lists_dir otherwise).
-    fn build_zapret2_ru_ultimate_args(bin_dir: &Path, lists_dir: &Path) -> Vec<String> {
-        let settings = crate::platform::settings::load_settings();
+    fn build_zapret2_ru_ultimate_args(bin_dir: &Path, lists_dir: &Path, settings: &AppSettings) -> Vec<String> {
         let auto = if settings.auto_hostlist_enabled {
             Some(auto_hostlist_path(lists_dir))
         } else {
@@ -2595,7 +2602,8 @@ impl Supervisor {
         new_lines: &[String],
     ) {
         let marker = format!("--new={}", section);
-        let Some(start) = args.iter().position(|a| a == &marker) else {
+        let name = format!("--name={section}");
+        let Some(start) = args.iter().position(|a| a == &marker || a == &name) else {
             return;
         };
         let end = args
@@ -2666,8 +2674,10 @@ impl Supervisor {
     fn build_arguments(
         &self,
         binaries: &ZapretBinaries,
-        strategy_id: Option<&str>,
+        strategy_id: &str,
         custom_args: Option<Vec<String>>,
+        strategies: &[LuaStrategy],
+        settings: &AppSettings,
     ) -> Result<Vec<String>, ProcessError> {
         // Auto-hostlist lifecycle (design §3/§4): every start path —
         // preset or one-off custom args — funnels through here, so
@@ -2688,14 +2698,9 @@ impl Supervisor {
             );
         }
 
-        let mut final_args = if let Some(args) = custom_args {
-            if !args.is_empty() {
-                args
-            } else {
-                self.resolve_strategy_args(binaries, strategy_id)?
-            }
-        } else {
-            self.resolve_strategy_args(binaries, strategy_id)?
+        let mut final_args = match custom_args {
+            Some(args) if !args.is_empty() => args,
+            _ => self.resolve_strategy_args(binaries, strategy_id, strategies, settings)?,
         };
 
         // Game-filter variables in caller-supplied arguments (issue #6):
@@ -2706,7 +2711,6 @@ impl Supervisor {
         // launch without re-import. Built-in presets never contain the
         // variables, so the check below is a no-op fast path for them.
         if final_args.iter().any(|a| a.contains("%GameFilter")) {
-            let settings = crate::platform::settings::load_settings();
             for arg in final_args.iter_mut() {
                 *arg = crate::platform::expand_game_filter_vars(
                     arg,
@@ -2724,7 +2728,7 @@ impl Supervisor {
         // diagnostics; a user-supplied --debug=N in custom args is respected
         // as-is and wins over the setting.
         if !final_args.iter().any(|a| a.starts_with("--debug")) {
-            let debug_flag = if crate::platform::settings::load_settings().engine_debug {
+            let debug_flag = if settings.engine_debug {
                 "--debug=1"
             } else {
                 "--debug=0"
@@ -2742,7 +2746,7 @@ impl Supervisor {
         // with "could not read <file>" and the bypass start fails. Idempotent
         // for already-correct argument lists (bare file names, `--dpi-desync=fake`,
         // `--dpi-desync=fake,multisplit`, `--dpi-desync-cutoff=...` pass through).
-        let mut final_args = Self::normalize_desync_blob_args(&final_args, &binaries.bin_dir);
+        Self::normalize_desync_blob_args(&mut final_args, &binaries.bin_dir);
 
         // QUIC→TCP mode: drop UDP/443 at the engine so browsers fall
         // back to TCP instead of hanging on broken QUIC. The injection
@@ -2750,7 +2754,7 @@ impl Supervisor {
         // profiles that never load zapret-antidpi.lua; see
         // inject_quic_kill_switch. Logged either way so the engine log
         // alone explains whether QUIC is dead.
-        if crate::platform::settings::load_settings().quic_to_tcp {
+        if settings.quic_to_tcp {
             match Self::inject_quic_kill_switch(&mut final_args) {
                 QuicKillSwitch::Injected => {
                     self.log(
@@ -2779,59 +2783,31 @@ impl Supervisor {
     /// engine binary directory (stripping a redundant `bin/` prefix) when the
     /// referenced file actually exists there. Everything else is passed
     /// through byte-for-byte.
-    fn normalize_desync_blob_args(args: &[String], bin_dir: &Path) -> Vec<String> {
-        let mut out: Vec<String> = Vec::with_capacity(args.len());
+    fn normalize_desync_blob_args(args: &mut [String], bin_dir: &Path) {
         for arg in args {
-            let mut tok = arg.clone();
-            if let Some(eq) = tok.find('=') {
-                let key = tok[..eq].to_string();
-                if key.starts_with("--dpi-desync") {
-                    let value = tok[eq + 1..].to_string();
-                    // Comma only: the list is rejoined with ',' below, so a
-                    // colon split would corrupt sub-options that legitimately
-                    // carry colons (host:port style values) whenever any
-                    // other sub-option in this argument changes.
-                    let subs: Vec<String> = value
-                        .split(',')
-                        .map(|s| s.to_string())
-                        .collect();
-                    let mut rebuilt: Vec<String> = Vec::with_capacity(subs.len());
-                    let mut changed = false;
-                    for sub in subs {
-                        let sub_str: &str = &sub;
-                        if let Some((name, file)) = sub_str.split_once('=') {
-                            let file_trimmed = file.trim();
-                            if !name.contains("fake") || file_trimmed.is_empty() {
-                                rebuilt.push(sub_str.to_string());
-                                continue;
-                            }
-                            let resolved = Self::resolve_engine_blob(file_trimmed, bin_dir);
-                            if resolved != file_trimmed {
-                                changed = true;
-                                rebuilt.push(format!("{}={}", name, resolved));
-                            } else {
-                                rebuilt.push(sub_str.to_string());
-                            }
-                        } else if sub_str.contains('/') {
-                            let resolved = Self::resolve_engine_blob(sub_str, bin_dir);
-                            if resolved != sub_str {
-                                changed = true;
-                                rebuilt.push(resolved);
-                            } else {
-                                rebuilt.push(sub_str.to_string());
-                            }
-                        } else {
-                            rebuilt.push(sub_str.to_string());
-                        }
-                    }
-                    if changed {
-                        tok = format!("{}={}", key, rebuilt.join(","));
-                    }
+            if !arg.starts_with("--dpi-desync") || !arg.contains(['/', '\\']) { continue; }
+            let Some((key, value)) = arg.split_once('=') else { continue };
+            // Split only on commas: colons can be part of an option value.
+            let mut rebuilt = String::with_capacity(arg.len());
+            rebuilt.push_str(key);
+            rebuilt.push('=');
+            for (i, sub) in value.split(',').enumerate() {
+                if i != 0 { rebuilt.push(','); }
+                let (prefix, file) = match sub.split_once('=') {
+                    Some((name, file)) if name.contains("fake") => (&sub[..name.len()+1], file.trim()),
+                    None if sub.contains('/') => ("", sub),
+                    _ => { rebuilt.push_str(sub); continue; }
+                };
+                let resolved = Self::resolve_engine_blob(file, bin_dir);
+                if resolved == file {
+                    rebuilt.push_str(sub);
+                } else {
+                    rebuilt.push_str(prefix);
+                    rebuilt.push_str(&resolved);
                 }
             }
-            out.push(tok);
+            if rebuilt != *arg { *arg = rebuilt; }
         }
-        out
     }
 
     /// Resolves a DPI fake-blob file reference against the engine binary
@@ -2865,16 +2841,14 @@ impl Supervisor {
     fn resolve_strategy_args(
         &self,
         binaries: &ZapretBinaries,
-        strategy_id: Option<&str>,
+        strat_id: &str,
+        strategies: &[LuaStrategy],
+        settings: &AppSettings,
     ) -> Result<Vec<String>, ProcessError> {
-        let strat_id = strategy_id.unwrap_or("flowseal-alt");
-
         let lists_dir = binaries
             .lists_dir
             .clone()
             .unwrap_or_else(|| binaries.bin_dir.join("../lists"));
-
-        Self::ensure_user_lists_exist(&lists_dir);
 
         // 1. If it's a Flowseal preset, build Flowseal arguments using resolved directories.
         // Known presets are exactly the five discovered in
@@ -2895,12 +2869,12 @@ impl Supervisor {
                     strat_id
                 )));
             }
-            return Ok(Self::build_flowseal_args(strat_id, &binaries.bin_dir, &lists_dir));
+            return Ok(Self::build_flowseal_args(strat_id, &binaries.bin_dir, &lists_dir, settings));
         }
 
         // 2. If it's the flagship zapret2 Ultimate Russia preset, build winws2 arguments
         if strat_id == "zapret2-ru-ultimate" {
-            return Ok(Self::build_zapret2_ru_ultimate_args(&binaries.bin_dir, &lists_dir));
+            return Ok(Self::build_zapret2_ru_ultimate_args(&binaries.bin_dir, &lists_dir, settings));
         }
 
         // 2b. Imported community strategies (kinlay0 collection,
@@ -2909,7 +2883,6 @@ impl Supervisor {
         // list resolution mirrors branch 4's l() exactly: the bundled
         // copy under bin/lists wins over the user lists directory.
         if let Some(imported) = crate::engine::imported_strategies::find(strat_id) {
-            let settings = crate::platform::settings::load_settings();
             let auto = if settings.auto_hostlist_enabled {
                 Some(auto_hostlist_path(&lists_dir))
             } else {
@@ -2925,8 +2898,7 @@ impl Supervisor {
             return Ok(Self::build_imported_args(imported, auto.as_deref(), &l));
         }
 
-        let strategies = discover_strategies().unwrap_or_default();
-        let target_strategy = strategies.iter().find(|s| s.id == strat_id).cloned();
+        let target_strategy = strategies.iter().find(|s| s.id == strat_id);
 
         // 3. If it's a custom profile with defined arguments, use them directly
         if let Some(ref strat) = target_strategy {
@@ -3032,27 +3004,35 @@ impl Supervisor {
             }
         };
 
-        let settings = crate::platform::settings::load_settings();
         let game_tcp = Self::sanitize_port_spec(&settings.game_filter_tcp);
         let game_udp = Self::sanitize_port_spec(&settings.game_filter_udp);
 
-        // Auto-hostlist paths (design §3): the static lists resolve
-        // through the same l() as everywhere else; the auto path is
-        // absolute in the user lists directory — the engine writes
-        // to it, so the bundled bin/lists copy must never be used.
+        // Auto-hostlist state (design §3): only the auto file path is
+        // gated by the setting, because only that line is part of the
+        // gate. The include lists themselves are always passed - the
+        // QUIC section needs them regardless of the gate.
         let auto_lists = if settings.auto_hostlist_enabled {
             Some(AutoLists {
-                general: l("list-general.txt"),
-                general_user: l("list-general-user.txt"),
-                exclude: l("list-exclude.txt"),
-                exclude_user: l("list-exclude-user.txt"),
                 auto_path: auto_hostlist_path(&lists_dir),
             })
         } else {
             None
         };
 
-        Ok(Self::build_lua_preset_args(
+        // Include and exclusion lists, always: the includes gate the
+        // QUIC section and the exclusions are independent of the auto
+        // gate in every section.
+        let lists = PresetLists {
+            general: l("list-general.txt"),
+            general_user: l("list-general-user.txt"),
+            host_exclude: l("list-exclude.txt"),
+            host_exclude_user: l("list-exclude-user.txt"),
+            ipset_exclude: l("ipset-exclude.txt"),
+            ipset_exclude_user: l("ipset-exclude-user.txt"),
+        };
+        let wssize = Self::wssize_needs_globals(&strat.id);
+
+        let mut args = Self::build_lua_preset_args(
             settings.split_tunnel_mode,
             &game_tcp,
             &game_udp,
@@ -3062,8 +3042,44 @@ impl Supervisor {
             &l("list-google.txt"),
             &l("ipset-all.txt"),
             auto_lists.as_ref(),
+            &lists,
             strat.id == "syndata",
-        ))
+            wssize,
+        );
+        if strat.id == "prism-ws" {
+            if !binaries.bin_dir.join("zapret-wssize.lua").is_file() || antidpi_init.is_none() {
+                return Err(ProcessError::InvalidStrategy("Prism + WS: отсутствуют модули Lua в bin".into()));
+            }
+            Self::add_ws_module(&mut args)?;
+        }
+        Ok(args)
+    }
+
+    fn add_ws_module(args: &mut Vec<String>) -> Result<(), ProcessError> {
+        let index = args.iter().position(|a| a == "--lua-init=@zapret-antidpi.lua")
+            .ok_or_else(|| ProcessError::InvalidStrategy("Prism + WS: zapret-antidpi.lua".into()))?;
+        args.insert(index + 1, "--lua-init=@zapret-wssize.lua".into());
+        Ok(())
+    }
+
+    /// Whether this preset needs the two engine-wide arguments its
+    /// technique depends on: `--wf-tcp-empty=1` and
+    /// `--ipcache-hostname=1`.
+    ///
+    /// Both are global, not per-profile, so they cannot ride on the
+    /// preset's own section: turning them on for one preset turns them
+    /// on for the whole engine run. They also cost real CPU
+    /// (`--wf-tcp-empty=1` roughly doubles the intercepted packet
+    /// volume on heavy downloads), which is why they are not always on.
+    /// The window-size technique needs them both: without the first it
+    /// never sees the bare ACKs it rewrites, and without the second the
+    /// hostlist does not work in the profile's zero phase, so the
+    /// googlevideo-only gate would not hold.
+    ///
+    /// Single source of truth: the frontend's engine globals in
+    /// supervisor.rs read this same id set (see the preset's header).
+    fn wssize_needs_globals(strategy_id: &str) -> bool {
+        matches!(strategy_id, "wssize" | "prism-ws")
     }
 
     /// Settings spelling of the split tunnel mode ("full" | "strict" |
@@ -3086,16 +3102,25 @@ impl Supervisor {
     /// resolved by the caller and passed in: the two --lua-init lines
     /// (None when a script is not loaded), the resolved list paths
     /// used by STRICT and GAME, and the already-sanitized game port
-    /// specs. FULL reproduces the historical branch-4 list byte for
-    /// byte; STRICT and GAME deviate from it exactly as documented on
-    /// each block below.
+    /// specs. FULL keeps the historical branch-4 layout; STRICT and
+    /// GAME deviate from it exactly as documented on each block below.
     ///
     /// `auto` (design §3): when Some, the FULL/GAME main TCP section
     /// gains hostlist gating plus `--hostlist-auto` and stops being
     /// "desync everything captured"; when None the section stays
-    /// ungated and the list is byte for byte the historical one.
-    /// STRICT never takes the gate (its sections are narrow by
-    /// construction), so the parameter is ignored there.
+    /// ungated. STRICT never takes the gate (its sections are narrow
+    /// by construction), so the parameter is ignored there.
+    ///
+    /// `lists` carries everything that is NOT part of that gate: the
+    /// include lists (the QUIC section is gated by them at all times,
+    /// with or without the auto feature) and the exclusion lists every
+    /// TCP and QUIC section carries unconditionally. They are
+    /// orthogonal to `auto`: the gate says which hosts get desync at
+    /// all, these lists keep it off hosts known to break with it and
+    /// off local address space. They are not optional — a preset
+    /// without the exclusions desyncs Steam downloads, NVIDIA and
+    /// Visual Studio traffic, and a QUIC section without the includes
+    /// fakes every QUIC Initial on the machine.
     ///
     /// `syndata`: only the syndata preset (id "syndata") passes true.
     /// Its technique lives in a desync instance of its own (it must
@@ -3117,7 +3142,9 @@ impl Supervisor {
         google_list: &str,
         ipset_all: &str,
         auto: Option<&AutoLists>,
+        lists: &PresetLists,
         syndata: bool,
+        wssize: bool,
     ) -> Vec<String> {
         use crate::platform::settings::SplitTunnelMode;
         let is_strict = mode == SplitTunnelMode::Strict;
@@ -3142,6 +3169,23 @@ impl Supervisor {
             args.push("--wf-udp-out=443,19294-19344,50000-65535".into());
         }
 
+        // The window-size preset's two engine-wide prerequisites. They
+        // are global flags, so they must be emitted next to the capture
+        // filters, not inside the preset's section. See
+        // wssize_needs_globals for why each one is mandatory. Both are
+        // last in this block on purpose: the capture filters above are
+        // the ones every preset shares, so the diff for any other
+        // preset stays empty.
+        if wssize {
+            // Intercept bare ACKs. Without this the preset never sees
+            // the packets whose window it rewrites.
+            args.push("--wf-tcp-empty=1".into());
+            // Let hostlist filters work in the profile's zero phase.
+            // Without this the googlevideo-only gate does not hold and
+            // the preset would cut speed for every TLS host it sees.
+            args.push("--ipcache-hostname=1".into());
+        }
+
         // UDP fake payloads, mirrored from the flagship's sections. Without
         // them the UDP sections below would have no blob to send; the
         // files live in bin/ next to the engine, same as the flagship.
@@ -3154,8 +3198,38 @@ impl Supervisor {
         // The preset's TLS desync pair: identical parameters in the
         // FULL section and in both STRICT gated sections. The mode
         // changes WHERE desync applies, never HOW it desyncs.
-        let fake_tls =
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid";
+        //
+        // Three fooling options ride on the fake. They answer
+        // different checks, so all three stay together:
+        //   tcp_md5        - adds a TCP MD5 signature option. Two
+        //                    effects, one solid and one claimed: the
+        //                    server did not negotiate MD5, so it
+        //                    ignores the segment, which is what a fake
+        //                    wants anyway; and the reference presets
+        //                    carry it on the theory that a DPI treats
+        //                    an MD5-signed packet as authenticated and
+        //                    skips deep inspection. The first is how
+        //                    TCP works, the second is the reference's
+        //                    rationale and is not something we measured.
+        //   tcp_ts=-600000 - shifts the timestamp option by 600000 ms,
+        //                    i.e. ten minutes into the past. A peer
+        //                    that validates timestamps (PAWS) then
+        //                    treats the decoy as an old duplicate for
+        //                    its sequence number and discards it, so
+        //                    the DPI sees the fake while the server
+        //                    keeps using the real packet.
+        //   ip_id=zero     - zeroes the IPv4 identification field,
+        //                    which is the form Windows and Linux emit
+        //                    for atomic datagrams (DF set). The decoy
+        //                    then carries the same identification
+        //                    shape as ordinary traffic.
+        // tcp_ts is a no-op when the connection has no timestamp
+        // option (apply_fooling logs and moves on), so a client that
+        // disabled timestamps loses nothing else. ip_id=zero does not
+        // collide with the ipfrag preset: rawsend_dissect_ipfrag
+        // already replaces a zero id with a random one because
+        // fragments with id 0 are dropped.
+        let fake_tls = "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid:tcp_ts=-600000:ip_id=zero";
         let multisplit =
             "--lua-desync=multisplit:pos=2:seqovl=5:seqovl_pattern=0x1603030000";
         // The syndata preset's extra instance: same fake blob and
@@ -3163,7 +3237,86 @@ impl Supervisor {
         // Placed before the section's payload lines (see below), so
         // no --payload restriction applies to it.
         let syndata_spec =
-            "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid";
+            "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid:tcp_ts=-600000:ip_id=zero";
+
+        // Exclusion lines, split in the two families because the auto
+        // gate already emits the host pair and the game sections carry
+        // the ipset pair themselves. Order copies the way Flowseal's
+        // --template=i imports them: host excludes, then address
+        // excludes.
+        let host_exclude_lines: Vec<String> = vec![
+            format!("--hostlist-exclude={}", lists.host_exclude),
+            format!("--hostlist-exclude={}", lists.host_exclude_user),
+        ];
+        let ipset_exclude_lines: Vec<String> = vec![
+            format!("--ipset-exclude={}", lists.ipset_exclude),
+            format!("--ipset-exclude={}", lists.ipset_exclude_user),
+        ];
+        let mut exclude_lines: Vec<String> =
+            Vec::with_capacity(host_exclude_lines.len() + ipset_exclude_lines.len());
+        exclude_lines.extend(host_exclude_lines.iter().cloned());
+        exclude_lines.extend(ipset_exclude_lines.iter().cloned());
+
+        // Include lines for the QUIC section: unlike the TCP section,
+        // this section is gated by the lists themselves at all times,
+        // not by the auto feature.
+        let include_lines: Vec<String> = vec![
+            format!("--hostlist={}", lists.general),
+            format!("--hostlist={}", lists.general_user),
+        ];
+
+        // Window-size profile. Emitted in BOTH modes, because the two
+        // engine globals above are emitted in both as well: a preset
+        // whose globals are on but whose profile is missing would cost
+        // the extra packet interception for nothing.
+        //
+        // Position is load-bearing: the engine takes the first profile
+        // whose filters match and stops scanning. The main TCP section
+        // in FULL matches every TLS host on 443, so a WS profile after
+        // it would never see a googlevideo connection. Flowseal places
+        // its GooglevideoWS profile in the same spot, ahead of Domain
+        // Quic and Domain TLS.
+        //
+        // The body deliberately carries NO leading `--new`: the very
+        // first profile of an argument list is implicit, and opening it
+        // with `--new=...` would leave an empty profile in front of it.
+        // The caller closes the profile by
+        // opening the next one.
+        let push_wssize_section = |args: &mut Vec<String>| {
+            // Label the implicit profile so the engine log names it.
+            // `--name` only sets the current profile's name; it does NOT
+            // open a new profile, so it is the one header that is safe
+            // on the implicit first profile.
+            args.push("--name=googlevideo_ws".into());
+            // Narrow on purpose: this profile must claim only video
+            // delivery, nothing else on the machine.
+            args.push("--filter-tcp=443".into());
+            args.push("--hostlist-domains=googlevideo.com".into());
+            // Positions opened into the past so the profile sees the
+            // connection from its SYN once the hostname is cached. The
+            // first connection is only seen from ClientHello - that is
+            // the one the retry breaks, which is what fills the cache.
+            args.push("--payload=all".into());
+            args.push("--in-range=-s1".into());
+            args.push("--lua-desync=wssize_first_retry".into());
+            args.push("--lua-desync=wssize_compensate".into());
+            // Back to unrestricted positions for the window rewrite: it
+            // must apply to the SYN and to the ACKs that follow, not
+            // only to the beginning of the flow.
+            args.push("--in-range=x".into());
+            // The stock wssize from zapret-antidpi.lua. wsize=1, scale=1
+            // follows the preset's reference; the manual calls
+            // wsize=1:scale=6 typical, and wsize is deliberately not
+            // lowered because a zero window would stop the transfer
+            // outright. The release happens at the cutoff in
+            // wssize_compensate, not here.
+            args.push("--lua-desync=wssize:wsize=1:scale=1".into());
+            // The ClientHello split. midsld-1 cuts one byte inside the
+            // second-level label, so the SNI does not survive in one
+            // segment for a DPI that reassembles only partially.
+            args.push("--payload=tls_client_hello".into());
+            args.push("--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero".into());
+        };
 
         if is_strict {
             // STRICT (design variant A): the ungated TCP section is
@@ -3188,12 +3341,27 @@ impl Supervisor {
             if let Some(init) = preset_init {
                 args.push(init.into());
             }
+            // The WS profile must come before every other section: it is
+            // the only one narrow enough to be claimed first, and in
+            // STRICT it matters even more than in FULL, because
+            // google_tcp matches list-google, which contains
+            // googlevideo.com. A WS section placed after google_tcp
+            // would never be reached. The --lua-init lines above are
+            // executed once at startup, so their position relative to
+            // the sections does not matter.
+            if wssize {
+                push_wssize_section(&mut args);
+            }
             args.push("--new=discord_tcp".into());
             args.push("--filter-tcp=443".into());
             args.push(format!(
                 "--hostlist-domains={}",
                 Self::DISCORD_MEDIA_DOMAINS
             ));
+            // discord_tcp stays free of excludes on purpose: it is
+            // already gated by --hostlist-domains=discord.media, and
+            // Flowseal's Discord Media section carries no --import
+            // either, so it never gets the template's lists.
             if syndata {
                 args.push(syndata_spec.into());
             }
@@ -3204,6 +3372,10 @@ impl Supervisor {
             args.push("--new=google_tcp".into());
             args.push("--filter-tcp=443".into());
             args.push(format!("--hostlist={}", google_list));
+            // No excludes needed: this section only matches
+            // list-google.txt, which shares nothing with the
+            // exclusion lists. Flowseal's Youtube section has no
+            // --import either.
             if syndata {
                 args.push(syndata_spec.into());
             }
@@ -3212,10 +3384,41 @@ impl Supervisor {
             args.push("--payload=tls_client_hello".into());
             args.push(multisplit.into());
         } else {
+            // Window-size profile, FIRST among FULL's sections for the
+            // same reason as in STRICT. See push_wssize_section. The
+            // closing --new is needed here (STRICT gets one from its
+            // `--new=discord_tcp`): in FULL the main section is a bare
+            // `--filter-tcp=...` that relies on being the implicit
+            // first profile, so without the separator the WS profile
+            // would swallow it.
+            //
+            // The three lua-init lines move up here for this preset and
+            // are skipped in the main section below, so they appear
+            // exactly once but BEFORE the first profile. FULL's
+            // historical layout declares them inside the main section;
+            // that works only because that section is the first
+            // profile. With a profile in front, relying on "lua-init is
+            // executed at startup anyway" would be a guess about
+            // parse order, and the reference puts init first.
+            if wssize {
+                if let Some(init) = lib_init {
+                    args.push(init.into());
+                }
+                if let Some(init) = antidpi_init {
+                    args.push(init.into());
+                }
+                if let Some(init) = preset_init {
+                    args.push(init.into());
+                }
+                push_wssize_section(&mut args);
+                args.push("--new".into());
+            }
             // FULL (and the GAME base): the historical ungated TCP
-            // section, byte for byte when auto is None.
+            // section. With auto None it differs from the historical
+            // list only by the exclusion lines, which the historical
+            // list was missing (that is the bug this fixes).
             args.push("--filter-tcp=80,443,2053,2083,2087,2096,8443".into());
-            if let Some(auto) = auto {
+            if auto.is_some() {
                 // Auto-hostlist gating (design §3), right after the
                 // filter, before the payload lines: listed hosts get
                 // desync immediately, unlisted ones go through the
@@ -3226,25 +3429,36 @@ impl Supervisor {
                 // preset would route its own traffic through the
                 // failure detector (and the auto-tune probes with
                 // it) instead of the immediate include.
-                args.push(format!("--hostlist={}", auto.general));
-                args.push(format!("--hostlist={}", auto.general_user));
+                args.push(format!("--hostlist={}", lists.general));
+                args.push(format!("--hostlist={}", lists.general_user));
                 args.push(format!("--hostlist={}", google_list));
-                args.push(format!("--hostlist-exclude={}", auto.exclude));
-                args.push(format!("--hostlist-exclude={}", auto.exclude_user));
+            }
+            // Exclusions come next and are NOT conditional on the
+            // gate: they must be there whether the auto-hostlist is
+            // on or off, or a preset without the gate desyncs Steam,
+            // NVIDIA and Visual Studio traffic as well.
+            args.extend(exclude_lines.iter().cloned());
+            if let Some(auto) = auto {
                 args.push(format!("--hostlist-auto={}", auto.auto_path));
             }
-            if let Some(init) = lib_init {
-                args.push(init.into());
-            }
-            // Antidpi between lib and preset: the preset loads last
-            // so its fake()/multisplit() overrides win (order is
-            // load-bearing — the flagship and the imported builders
-            // use the same lib → antidpi order).
-            if let Some(init) = antidpi_init {
-                args.push(init.into());
-            }
-            if let Some(init) = preset_init {
-                args.push(init.into());
+            // The lua-init lines are emitted above, before the WS
+            // profile, when this preset is the window-size one; for
+            // every other preset they stay here, in their historical
+            // spot inside the implicit first section.
+            if !wssize {
+                if let Some(init) = lib_init {
+                    args.push(init.into());
+                }
+                // Antidpi between lib and preset: the preset loads last
+                // so its fake()/multisplit() overrides win (order is
+                // load-bearing — the flagship and the imported builders
+                // use the same lib → antidpi order).
+                if let Some(init) = antidpi_init {
+                    args.push(init.into());
+                }
+                if let Some(init) = preset_init {
+                    args.push(init.into());
+                }
             }
             if syndata {
                 args.push(syndata_spec.into());
@@ -3252,7 +3466,7 @@ impl Supervisor {
             args.push("--payload=tls_client_hello".into());
             args.push(fake_tls.into());
             args.push("--payload=http_req".into());
-            args.push("--lua-desync=fake:blob=fake_default_http:tcp_md5".into());
+            args.push("--lua-desync=fake:blob=fake_default_http:tcp_md5:tcp_ts=-600000:ip_id=zero".into());
             args.push("--payload=tls_client_hello,http_req".into());
             args.push(multisplit.into());
         }
@@ -3262,8 +3476,7 @@ impl Supervisor {
         // voice and YouTube QUIC passed through untouched: voice did
         // not work on any discovered preset. These two sections mirror
         // the flagship's discord_voice and quic_youtube sections (same
-        // blobs, same repeats); the QUIC section is intentionally
-        // ungated like branch 4's TCP section. Caveat: presets whose
+        // blobs, same repeats). Caveat: presets whose
         // fake() loops (yt4k, tspu-max) triple the UDP fakes too
         // (voice: up to 72 in a burst at flow start, out-range
         // n1-n4 x 18, ~86 KB; QUIC: 33 per Initial, vs the
@@ -3271,6 +3484,23 @@ impl Supervisor {
         // leaves UDP unprotected by design.
         args.push("--new=discord_voice".into());
         args.push("--filter-udp=19294-19344,50000-65535".into());
+        // L7 gate, copied from Flowseal's Discord Voice. Without it
+        // the section fakes EVERY outgoing datagram in 50000-65535
+        // (six decoys per flow start, --out-range=n1-n4): game
+        // traffic, WebRTC, plain DNS-over-UDP and anything else a
+        // program picks in that range gets six forged packets before
+        // its own. With the gate only datagrams the engine recognises
+        // as Discord IP discovery or STUN are touched, which is what
+        // Discord voice actually sends.
+        //
+        // The risk this accepts: if L7 detection misses a real voice
+        // datagram, that flow gets no decoy. Flowseal ships the same
+        // gate on the same section, and Discord voice is built on
+        // exactly these two protocols, so a miss is not expected.
+        args.push("--filter-l7=discord,stun".into());
+        // No excludes here: Flowseal's Discord Voice section carries
+        // no --import either, and a hostname is unknown for a UDP
+        // flow anyway.
         args.push("--payload=all".into());
         args.push("--out-range=n1-n4".into());
         args.push("--lua-desync=fake:blob=discord_udp:repeats=6".into());
@@ -3281,8 +3511,38 @@ impl Supervisor {
             // section above stays: voice is Discord.
             args.push("--new=quic".into());
             args.push("--filter-udp=443".into());
+            // Host gate, copied from Flowseal's Domain Quic. Without it
+            // this section fakes every QUIC Initial on the machine:
+            // eleven decoys for each connection to any site that uses
+            // QUIC, whether or not the preset was meant to touch it.
+            // Flowseal's section is gated by list-general plus
+            // list-google; ours uses the same two lists, so the preset
+            // covers exactly the hosts it names.
+            //
+            // The gate is unconditional, unlike the TCP section's: it
+            // is what keeps the section narrow, not the auto-hostlist
+            // feature, so it stays on with auto off. list-google is
+            // here for the same reason as in the TCP gate: YouTube
+            // serves video over QUIC from googlevideo.com, which lives
+            // only in list-google, and this preset exists for it.
+            args.extend(include_lines.iter().cloned());
+            args.push(format!("--hostlist={}", google_list));
+            // Flowseal's Domain Quic section imports the template
+            // (--import=h), so it carries both exclusion families.
+            args.extend(exclude_lines.iter().cloned());
             args.push("--payload=quic_initial".into());
             args.push("--lua-desync=fake:blob=quic_google:repeats=11".into());
+            // The fakes are decoys; this line touches the REAL Initial.
+            // A QUIC client pads its Initial to at least 1200 bytes and
+            // usually stops right there, which gives a DPI a stable
+            // length to fingerprint. Growing the payload by 32 bytes
+            // (only inside the 1200..1300 window, so it never touches
+            // the small decoys or the server's own Initials) breaks
+            // that length match without touching the encrypted body:
+            // the extra bytes are appended after the packet the server
+            // parses.
+            args
+                .push("--lua-desync=udplen:increment=32:min=1200:max=1300".into());
         }
 
         if is_game {
@@ -3299,11 +3559,13 @@ impl Supervisor {
             args.push("--new=game_tcp".into());
             args.push(format!("--filter-tcp={}", game_tcp));
             args.push(format!("--ipset={}", ipset_all));
+            args.extend(ipset_exclude_lines.iter().cloned());
             args.push("--payload=tls_client_hello,http_req".into());
             args.push("--lua-desync=fake_plain:blob=fake_default_tls".into());
             args.push("--new=game_udp".into());
             args.push(format!("--filter-udp={}", game_udp));
             args.push(format!("--ipset={}", ipset_all));
+            args.extend(ipset_exclude_lines.iter().cloned());
             args.push("--payload=all".into());
             args.push("--out-range=n1-n3".into());
             args.push("--lua-desync=fake_plain:blob=game_udp:repeats=12".into());
@@ -3349,6 +3611,39 @@ impl Supervisor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn log_line(timestamp: u64) -> LogCommand {
+        LogCommand::Line(LogEntry { timestamp, level: "info".into(), message: String::new(), sequence: None })
+    }
+
+    #[tokio::test]
+    async fn log_batches_preserve_order_and_flush_on_close() {
+        let (tx, rx) = channel(1105);
+        let ring = Arc::default();
+        for timestamp in 0..1105 { tx.try_send(log_line(timestamp)).unwrap(); }
+        drop(tx);
+        Supervisor::run_log_worker(rx, Arc::clone(&ring), SinkSlot::new()).await;
+        let logs = ring.lock();
+        assert_eq!(logs.iter().map(|e| e.timestamp).collect::<Vec<_>>(), (105..1105).collect::<Vec<_>>());
+        assert_eq!(logs.back().unwrap().sequence.unwrap() - logs.front().unwrap().sequence.unwrap(), 999);
+    }
+
+    #[tokio::test]
+    async fn clearing_queued_logs_keeps_only_entries_after_the_barrier() {
+        let (tx, rx) = channel(110);
+        let (done, cleared) = oneshot::channel();
+        let ring = Arc::default();
+        for timestamp in 0..105 { tx.try_send(log_line(timestamp)).unwrap(); }
+        tx.try_send(LogCommand::Clear(done)).unwrap();
+        tx.try_send(log_line(105)).unwrap();
+        drop(tx);
+        Supervisor::run_log_worker(rx, Arc::clone(&ring), SinkSlot::new()).await;
+        let through = cleared.await.unwrap();
+        let logs = ring.lock();
+        assert_eq!(logs.len(), 1);
+        assert_eq!(logs[0].timestamp, 105);
+        assert_eq!(logs[0].sequence, Some(through + 1));
+    }
 
     #[test]
     fn test_windivert_in_use_line_classification() {
@@ -3433,6 +3728,7 @@ mod tests {
     fn lua_test_args(
         mode: crate::platform::settings::SplitTunnelMode,
     ) -> Vec<String> {
+        let lists = lua_test_lists();
         Supervisor::build_lua_preset_args(
             mode,
             "1024-65535",
@@ -3443,38 +3739,54 @@ mod tests {
             "lists/list-google.txt",
             "lists/ipset-all.txt",
             None,
+            &lists,
+            false,
             false,
         )
     }
 
     #[test]
-    fn test_lua_full_mode_matches_historical_branch4_args() {
+    fn test_lua_full_mode_emits_historical_branch4_args_with_exclusions() {
         // FULL is the anchor: byte for byte the list branch 4 builds
-        // today, including the antidpi init between lib and preset.
+        // today, including the antidpi init between lib and preset and
+        // the exclusion lists every TCP/UDP section now carries.
         let expected: Vec<String> = [
             "--wf-tcp-out=80,443,2053,2083,2087,2096,8443",
             "--wf-udp-out=443,19294-19344,50000-65535",
             "--blob=discord_udp:@ACTIVE_DISCORD_UDP.bin",
             "--blob=quic_google:@quic_initial_www_google_com.bin",
             "--filter-tcp=80,443,2053,2083,2087,2096,8443",
+            "--hostlist-exclude=lists/list-exclude.txt",
+            "--hostlist-exclude=lists/list-exclude-user.txt",
+            "--ipset-exclude=lists/ipset-exclude.txt",
+            "--ipset-exclude=lists/ipset-exclude-user.txt",
             "--lua-init=@zapret-lib.lua",
             "--lua-init=@zapret-antidpi.lua",
             "--lua-init=@zapret-yt4k.lua",
             "--payload=tls_client_hello",
-            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid",
+            "--lua-desync=fake:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid:tcp_ts=-600000:ip_id=zero",
             "--payload=http_req",
-            "--lua-desync=fake:blob=fake_default_http:tcp_md5",
+            "--lua-desync=fake:blob=fake_default_http:tcp_md5:tcp_ts=-600000:ip_id=zero",
             "--payload=tls_client_hello,http_req",
             "--lua-desync=multisplit:pos=2:seqovl=5:seqovl_pattern=0x1603030000",
             "--new=discord_voice",
             "--filter-udp=19294-19344,50000-65535",
+            "--filter-l7=discord,stun",
             "--payload=all",
             "--out-range=n1-n4",
             "--lua-desync=fake:blob=discord_udp:repeats=6",
             "--new=quic",
             "--filter-udp=443",
+            "--hostlist=lists/list-general.txt",
+            "--hostlist=lists/list-general-user.txt",
+            "--hostlist=lists/list-google.txt",
+            "--hostlist-exclude=lists/list-exclude.txt",
+            "--hostlist-exclude=lists/list-exclude-user.txt",
+            "--ipset-exclude=lists/ipset-exclude.txt",
+            "--ipset-exclude=lists/ipset-exclude-user.txt",
             "--payload=quic_initial",
             "--lua-desync=fake:blob=quic_google:repeats=11",
+            "--lua-desync=udplen:increment=32:min=1200:max=1300",
         ]
         .iter()
         .map(|s| s.to_string())
@@ -3515,9 +3827,9 @@ mod tests {
     #[test]
     fn test_lua_syndata_preset_adds_syn_instance_before_payloads() {
         use crate::platform::settings::SplitTunnelMode;
-        const SYNDATA_SPEC: &str =
-            "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid";
+        const SYNDATA_SPEC: &str = "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid:tcp_ts=-600000:ip_id=zero";
         let build = |mode: SplitTunnelMode| {
+            let lists = lua_test_lists();
             Supervisor::build_lua_preset_args(
                 mode,
                 "1024-65535",
@@ -3528,7 +3840,9 @@ mod tests {
                 "lists/list-google.txt",
                 "lists/ipset-all.txt",
                 None,
+                &lists,
                 true,
+                false,
             )
         };
         let count = |args: &[String]| args.iter().filter(|a| a.as_str() == SYNDATA_SPEC).count();
@@ -3568,19 +3882,22 @@ mod tests {
     #[test]
     fn test_lua_syndata_preset_stays_behind_auto_gate() {
         use crate::platform::settings::SplitTunnelMode;
-        const SYNDATA_SPEC: &str =
-            "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid";
+        const SYNDATA_SPEC: &str = "--lua-desync=syndata:blob=fake_default_tls:tcp_md5:tls_mod=rnd,rndsni,dupsid:tcp_ts=-600000:ip_id=zero";
         // With auto-hostlist on (FULL and GAME share the gated main
-        // section), the instance must stay behind the WHOLE gate —
-        // all six lines — and still ahead of the first payload line,
+        // section), the instance must stay behind the WHOLE gate -
+        // the three includes, the four exclusion lists and the auto
+        // line - and still ahead of the first payload line,
         // so no hostlist restriction applies to it either.
         let auto = lua_test_auto();
+        let lists = lua_test_lists();
         let gate: Vec<String> = vec![
-            format!("--hostlist={}", auto.general),
-            format!("--hostlist={}", auto.general_user),
+            format!("--hostlist={}", lists.general),
+            format!("--hostlist={}", lists.general_user),
             "--hostlist=lists/list-google.txt".to_string(),
-            format!("--hostlist-exclude={}", auto.exclude),
-            format!("--hostlist-exclude={}", auto.exclude_user),
+            format!("--hostlist-exclude={}", lists.host_exclude),
+            format!("--hostlist-exclude={}", lists.host_exclude_user),
+            format!("--ipset-exclude={}", lists.ipset_exclude),
+            format!("--ipset-exclude={}", lists.ipset_exclude_user),
             format!("--hostlist-auto={}", auto.auto_path),
         ];
         for mode in [SplitTunnelMode::Full, SplitTunnelMode::GameMode] {
@@ -3594,7 +3911,9 @@ mod tests {
                 "lists/list-google.txt",
                 "lists/ipset-all.txt",
                 Some(&auto),
+                &lists,
                 true,
+                false,
             );
             assert_eq!(
                 args.iter().filter(|a| a.as_str() == SYNDATA_SPEC).count(),
@@ -3728,6 +4047,7 @@ mod tests {
         let ultimate = Supervisor::build_zapret2_ru_ultimate_args(
             std::path::Path::new("bin"),
             std::path::Path::new("lists"),
+            &AppSettings::default(),
         );
         let rewritten = nftables::rewrite_args_for_nfqws2(ultimate);
         assert_eq!(rewritten.port_sets.tcp.join(","), "80,443,2053,2083,2087,2096,8443");
@@ -3784,15 +4104,271 @@ mod tests {
         assert!(game_idx > quic_idx);
     }
 
+    /// The quic section must be gated by the include lists at ALL
+    /// times, independently of the auto-hostlist feature. Without the
+    /// gate it fakes every QUIC Initial on the machine (eleven decoys
+    /// per connection to any QUIC site), which is what this pins.
+    #[test]
+    fn test_lua_quic_section_always_gated_by_include_lists() {
+        use crate::platform::settings::SplitTunnelMode;
+        let expected = [
+            "--hostlist=lists/list-general.txt",
+            "--hostlist=lists/list-general-user.txt",
+            "--hostlist=lists/list-google.txt",
+        ];
+        // Both builders: with the auto gate and without it, the quic
+        // section must look the same.
+        for args in [
+            lua_test_args(SplitTunnelMode::Full),
+            lua_args_with_auto(SplitTunnelMode::Full),
+            lua_test_args(SplitTunnelMode::GameMode),
+            lua_args_with_auto(SplitTunnelMode::GameMode),
+        ] {
+            let quic_idx = args
+                .iter()
+                .position(|a| a == "--new=quic")
+                .expect("quic section present");
+            let filter_idx = args
+                .iter()
+                .position(|a| a == "--filter-udp=443")
+                .expect("quic filter present");
+            assert!(filter_idx > quic_idx);
+            for (i, want) in expected.iter().enumerate() {
+                assert_eq!(
+                    &args[filter_idx + 1 + i],
+                    want,
+                    "quic gate line {} must follow the quic filter",
+                    i
+                );
+            }
+        }
+        // STRICT has no quic section at all, so nothing to gate.
+        let strict = lua_test_args(SplitTunnelMode::Strict);
+        assert!(!strict.iter().any(|a| a == "--new=quic"));
+    }
+
+    // ---- Window-size (YouTube WS) ----
+
+    /// Shared inputs for the wssize preset: one GATED builder call
+    /// (auto on, the shipped configuration) so the test can prove
+    /// both that the WS section exists and that the insert did not
+    /// disturb the main section's gate.
+    fn lua_wssize_args() -> Vec<String> {
+        use crate::platform::settings::SplitTunnelMode;
+        let auto = lua_test_auto();
+        let lists = lua_test_lists();
+        Supervisor::build_lua_preset_args(
+            SplitTunnelMode::Full,
+            "1024-65535",
+            "1024-65535",
+            Some("--lua-init=@zapret-lib.lua"),
+            Some("--lua-init=@zapret-antidpi.lua"),
+            Some("--lua-init=@zapret-wssize.lua"),
+            "lists/list-google.txt",
+            "lists/ipset-all.txt",
+            Some(&auto),
+            &lists,
+            false,
+            true,
+        )
+    }
+
+    /// The window-size preset needs two engine-wide arguments and a
+    /// profile that comes BEFORE the main TCP section.
+    ///
+    /// All three points are load-bearing, and all three are easy to
+    /// lose in a refactor:
+    ///   - The two globals must be present, or the technique silently
+    ///     does nothing (`--wf-tcp-empty=1` off means no bare ACKs are
+    ///     intercepted, so the window is never rewritten).
+    ///   - The profile must be first: the engine takes the first
+    ///     profile whose filters match, and the main section matches
+    ///     every TLS host, so a WS profile after it would never see a
+    ///     googlevideo connection.
+    ///   - The profile must be narrowly gated: without the domain
+    ///     filter it would cut the window of every TLS connection on
+    ///     the machine, which costs speed everywhere.
+    #[test]
+    fn test_lua_wssize_profile_is_first_and_needs_globals() {
+        let args = lua_wssize_args();
+
+        // The two engine globals, right after the shared capture
+        // filters and before any section.
+        assert_eq!(args[0], "--wf-tcp-out=80,443,2053,2083,2087,2096,8443");
+        assert_eq!(args[1], "--wf-udp-out=443,19294-19344,50000-65535");
+        assert_eq!(args[2], "--wf-tcp-empty=1");
+        assert_eq!(args[3], "--ipcache-hostname=1");
+
+        // The WS profile is the IMPLICIT first profile: it must not
+        // open with `--new=`, or an empty profile would sit in front of
+        // it and the engine would warn about it (the defect the
+        // imported kinlay0-alt15 has).
+        assert!(
+            !args.iter().any(|a| a == "--new=googlevideo_ws"),
+            "an explicit --new would leave an empty profile in front"
+        );
+
+        // Nothing before the WS body may look like a profile header: the
+        // only lines ahead of it are the capture filters, the two
+        // globals, the blob definitions and the lua-init lines.
+        let ws = args
+            .iter()
+            .position(|a| a == "--filter-tcp=443")
+            .expect("ws filter present");
+        assert!(
+            !args[..ws]
+                .iter()
+                .any(|a| a.starts_with("--new") || a.starts_with("--filter-")),
+            "no profile may be opened before the ws body"
+        );
+
+        // The three lua-init lines appear exactly once, and they come
+        // BEFORE the first profile. The reference declares them ahead of
+        // every section; relying on "lua-init runs at startup anyway"
+        // would be a guess about parse order.
+        assert_eq!(
+            args.iter()
+                .filter(|a| a.starts_with("--lua-init="))
+                .count(),
+            3
+        );
+        let last_init = args
+            .iter()
+            .rposition(|a| a.starts_with("--lua-init="))
+            .expect("lua-init present");
+        assert!(
+            last_init < ws,
+            "lua-init must precede the first profile, not follow it"
+        );
+        let expected = [
+            "--filter-tcp=443",
+            "--hostlist-domains=googlevideo.com",
+            "--payload=all",
+            "--in-range=-s1",
+            "--lua-desync=wssize_first_retry",
+            "--lua-desync=wssize_compensate",
+            "--in-range=x",
+            "--lua-desync=wssize:wsize=1:scale=1",
+            "--payload=tls_client_hello",
+            "--lua-desync=multidisorder:pos=1,midsld-1:ip_id=zero",
+            "--new",
+        ];
+        for (i, want) in expected.iter().enumerate() {
+            assert_eq!(&args[ws + i], want, "ws line {} misplaced", i);
+        }
+
+        // The profile is labelled, and the label sits immediately before
+        // the filter: --name sets the current profile's name without
+        // opening a new one, which is exactly what an implicit first
+        // profile needs.
+        assert_eq!(args[ws - 1], "--name=googlevideo_ws");
+
+        // The main section follows the separator: nothing was swallowed.
+        let main = args
+            .iter()
+            .position(|a| a == "--filter-tcp=80,443,2053,2083,2087,2096,8443")
+            .expect("main section present");
+        assert!(ws < main, "ws section must precede the main TCP one");
+
+        // The main section still carries its own gate: the insert must
+        // not have swallowed the include lists or the auto file.
+        assert!(args[main + 1..]
+            .iter()
+            .any(|a| a == "--hostlist=lists/list-general.txt"));
+        assert!(args
+            .iter()
+            .any(|a| a == "--hostlist-auto=/user/lists/list-auto.txt"));
+    }
+
+    /// The same profile must be reachable in STRICT: google_tcp matches
+    /// list-google, which contains googlevideo.com, so a WS section
+    /// placed after it would never be reached. The globals are emitted
+    /// in STRICT too, and globals without a profile would be pure cost.
+    #[test]
+    fn test_lua_wssize_section_reaches_strict_mode_too() {
+        use crate::platform::settings::SplitTunnelMode;
+        let args = Supervisor::build_lua_preset_args(
+            SplitTunnelMode::Strict,
+            "1024-65535",
+            "1024-65535",
+            Some("--lua-init=@zapret-lib.lua"),
+            Some("--lua-init=@zapret-antidpi.lua"),
+            Some("--lua-init=@zapret-wssize.lua"),
+            "lists/list-google.txt",
+            "lists/ipset-all.txt",
+            None,
+            &lua_test_lists(),
+            false,
+            true,
+        );
+
+        assert!(args.iter().any(|a| a == "--wf-tcp-empty=1"));
+        assert!(args.iter().any(|a| a == "--ipcache-hostname=1"));
+
+        let ws = args
+            .iter()
+            .position(|a| a == "--hostlist-domains=googlevideo.com")
+            .expect("ws section present in STRICT");
+        let discord = args
+            .iter()
+            .position(|a| a == "--new=discord_tcp")
+            .expect("discord section present");
+        assert!(ws < discord, "ws section must precede discord_tcp");
+
+        // The lua-init lines have to come before the first profile, or
+        // the profile's functions are not defined when it runs.
+        let last_init = args
+            .iter()
+            .rposition(|a| a.starts_with("--lua-init="))
+            .expect("lua-init present");
+        assert!(last_init < ws, "lua-init must precede the ws section");
+    }
+
+    /// Every other preset must be byte-identical: no globals, no WS
+    /// section. This is the guard that keeps the new preset from
+    /// leaking into the eighteen that were shipped before it.
+    #[test]
+    fn test_lua_wssize_globals_do_not_leak_into_other_presets() {
+        use crate::platform::settings::SplitTunnelMode;
+        for mode in
+            [SplitTunnelMode::Full, SplitTunnelMode::GameMode, SplitTunnelMode::Strict]
+        {
+            let plain = lua_test_args(mode);
+            assert!(!plain.iter().any(|a| a == "--wf-tcp-empty=1"), "{:?}", mode);
+            assert!(!plain.iter().any(|a| a == "--ipcache-hostname=1"), "{:?}", mode);
+            // The WS profile is identified by its domain gate, not by a
+            // --new marker: it is the implicit first profile.
+            assert!(
+                !plain
+                    .iter()
+                    .any(|a| a == "--hostlist-domains=googlevideo.com"),
+                "{:?}",
+                mode
+            );
+            assert!(
+                !plain.iter().any(|a| a.contains("wssize")),
+                "{:?}",
+                mode
+            );
+        }
+    }
+
     // ---- Auto-hostlist (design: AUTO-HOSTLIST-DESIGN-DRAFT) ----
 
     fn lua_test_auto() -> AutoLists {
         AutoLists {
+            auto_path: "/user/lists/list-auto.txt".into(),
+        }
+    }
+
+    fn lua_test_lists() -> PresetLists {
+        PresetLists {
             general: "lists/list-general.txt".into(),
             general_user: "lists/list-general-user.txt".into(),
-            exclude: "lists/list-exclude.txt".into(),
-            exclude_user: "lists/list-exclude-user.txt".into(),
-            auto_path: "/user/lists/list-auto.txt".into(),
+            host_exclude: "lists/list-exclude.txt".into(),
+            host_exclude_user: "lists/list-exclude-user.txt".into(),
+            ipset_exclude: "lists/ipset-exclude.txt".into(),
+            ipset_exclude_user: "lists/ipset-exclude-user.txt".into(),
         }
     }
 
@@ -3800,6 +4376,7 @@ mod tests {
         mode: crate::platform::settings::SplitTunnelMode,
     ) -> Vec<String> {
         let auto = lua_test_auto();
+        let lists = lua_test_lists();
         Supervisor::build_lua_preset_args(
             mode,
             "1024-65535",
@@ -3810,6 +4387,8 @@ mod tests {
             "lists/list-google.txt",
             "lists/ipset-all.txt",
             Some(&auto),
+            &lists,
+            false,
             false,
         )
     }
@@ -3821,7 +4400,9 @@ mod tests {
         let without = lua_test_args(SplitTunnelMode::Full);
 
         // The gate sits right after the main TCP filter, before the
-        // lua-init and payload lines, in the design's exact order.
+        // lua-init and payload lines: the three include hostlists,
+        // then the four exclusion lists (which are always there, gate
+        // or no gate), then the auto file that closes the gate.
         let filter_idx = with_auto
             .iter()
             .position(|a| a == "--filter-tcp=80,443,2053,2083,2087,2096,8443")
@@ -3832,6 +4413,8 @@ mod tests {
             "--hostlist=lists/list-google.txt",
             "--hostlist-exclude=lists/list-exclude.txt",
             "--hostlist-exclude=lists/list-exclude-user.txt",
+            "--ipset-exclude=lists/ipset-exclude.txt",
+            "--ipset-exclude=lists/ipset-exclude-user.txt",
             "--hostlist-auto=/user/lists/list-auto.txt",
         ]
         .to_vec();
@@ -3839,12 +4422,29 @@ mod tests {
             assert_eq!(&with_auto[filter_idx + 1 + i], want, "gate line {} misplaced", i);
         }
 
-        // Removing the six gate lines reproduces the historical
-        // FULL list byte for byte: auto changes nothing else.
+        // Only the include hostlists and the auto line belong to the
+        // gate, and only in the MAIN TCP section: the same three
+        // includes are present in the quic section unconditionally,
+        // so a global strip would remove those too and the result
+        // would no longer match the gate-free list. Strip the span
+        // from the main filter up to the next section.
+        let gate_only: Vec<&str> = [
+            "--hostlist=lists/list-general.txt",
+            "--hostlist=lists/list-general-user.txt",
+            "--hostlist=lists/list-google.txt",
+            "--hostlist-auto=/user/lists/list-auto.txt",
+        ]
+        .to_vec();
+        let main_end = with_auto[filter_idx..]
+            .iter()
+            .position(|a| a.starts_with("--new="))
+            .map(|i| filter_idx + i)
+            .expect("a section follows the main one");
         let stripped: Vec<String> = with_auto
             .iter()
-            .filter(|a| !gate.contains(&a.as_str()))
-            .cloned()
+            .enumerate()
+            .filter(|(i, a)| !(*i > filter_idx && *i < main_end && gate_only.contains(&a.as_str())))
+            .map(|(_, a)| a.clone())
             .collect();
         assert_eq!(stripped, without);
     }
@@ -4404,7 +5004,8 @@ mod tests {
             "--dpi-desync=fake".to_string(),
             "--dpi-desync=any-protocol=1".to_string(),
         ];
-        let out = Supervisor::normalize_desync_blob_args(&args, &dir);
+        let mut out = args.clone();
+        Supervisor::normalize_desync_blob_args(&mut out, &dir);
         assert_eq!(
             out[1],
             "--dpi-desync=fake-quic=quic_initial_www_google_com.bin",
@@ -4435,7 +5036,8 @@ mod tests {
             "--dpi-desync=fake-tls=tls_clienthello_www_google_com.bin".to_string(),
             "--dpi-desync-cutoff=n4".to_string(),
         ];
-        let out = Supervisor::normalize_desync_blob_args(&args, &dir);
+        let mut out = args.clone();
+        Supervisor::normalize_desync_blob_args(&mut out, &dir);
         assert_eq!(out[1], "--dpi-desync=fake");
         assert_eq!(out[2], "--dpi-desync=fake,multisplit");
         assert_eq!(out[3], "--dpi-desync=fake-tls=tls_clienthello_www_google_com.bin");
@@ -4458,7 +5060,8 @@ mod tests {
             "--dpi-desync=any-protocol=127.0.0.1:443,fake-quic=bin/quic_initial_www_google_com.bin"
                 .to_string(),
         ];
-        let out = Supervisor::normalize_desync_blob_args(&args, &dir);
+        let mut out = args.clone();
+        Supervisor::normalize_desync_blob_args(&mut out, &dir);
         assert_eq!(
             out[1],
             "--dpi-desync=any-protocol=127.0.0.1:443,fake-quic=quic_initial_www_google_com.bin",
@@ -4481,9 +5084,10 @@ mod tests {
     /// The `--new=<slug>` section span of a built argument list.
     fn section_of<'a>(args: &'a [String], slug: &str) -> &'a [String] {
         let marker = format!("--new={}", slug);
+        let name = format!("--name={slug}");
         let start = args
             .iter()
-            .position(|a| a == &marker)
+            .position(|a| a == &marker || a == &name)
             .unwrap_or_else(|| panic!("section {} missing", slug));
         let end = args
             .iter()
@@ -4507,7 +5111,10 @@ mod tests {
             // Our root capture first, stock lua inits, no collection
             // wrapping anywhere in the output.
             assert_eq!(args[0], "--wf-tcp-out=80,443,2053,2083,2087,2096,8443", "{}", strat.id);
-            assert_eq!(args[1], "--wf-udp-out=443,19294-19344,50000-65535", "{}", strat.id);
+            assert_eq!(args[1], "--wf-udp-out=443,19294-19344,50000-50100", "{}", strat.id);
+            for ports in args.iter().filter_map(|arg| arg.strip_prefix("--filter-udp=")) {
+                assert!(matches!(ports, "443" | "19294-19344,50000-50100"), "{}: {ports}", strat.id);
+            }
             assert_eq!(
                 args.iter().filter(|a| a.starts_with("--lua-init=")).count(),
                 3,
@@ -4537,9 +5144,11 @@ mod tests {
             // The .bat game sections are dropped: 9 profiles become 7.
             let sections: Vec<&String> = args
                 .iter()
-                .filter(|a| a.starts_with("--new="))
+                .filter(|a| a.starts_with("--new=") || a.starts_with("--name="))
                 .collect();
             assert_eq!(sections.len(), 7, "{}", strat.id);
+            assert!(sections[0].starts_with("--name="));
+            assert!(sections[1..].iter().all(|a| a.starts_with("--new=")));
             // Blob completeness: every blob a desync chain references
             // is registered our way before the profiles start. Blob
             // references come as blob= (fake payload),
@@ -4551,7 +5160,7 @@ mod tests {
             // hex patterns, not blob names.
             let first_section = args
                 .iter()
-                .position(|a| a.starts_with("--new="))
+                .position(|a| a.starts_with("--name="))
                 .unwrap();
             for arg in &args {
                 if let Some(pos) = arg.find("--lua-desync=") {
@@ -4859,6 +5468,32 @@ mod tests {
             QuicKillSwitch::NoUdpCapture
         );
         assert_eq!(args, before);
+    }
+
+    #[test]
+    fn prism_ws_loads_both_modules_before_the_video_profile() {
+        use crate::platform::settings::SplitTunnelMode;
+        for mode in [SplitTunnelMode::Full, SplitTunnelMode::Strict, SplitTunnelMode::GameMode] {
+            let mut args = Supervisor::build_lua_preset_args(mode, "1024-65535", "1024-65535",
+                Some("--lua-init=@zapret-lib.lua"), Some("--lua-init=@zapret-antidpi.lua"),
+                Some("--lua-init=@zapret-prism.lua"), "lists/list-google.txt", "lists/ipset-all.txt",
+                None, &lua_test_lists(), false, Supervisor::wssize_needs_globals("prism-ws"));
+            Supervisor::add_ws_module(&mut args).unwrap();
+            let position = |arg: &str| args.iter().position(|a| a == arg).unwrap();
+            assert!(position("--lua-init=@zapret-wssize.lua") < position("--lua-init=@zapret-prism.lua"));
+            assert!(position("--lua-init=@zapret-prism.lua") < position("--name=googlevideo_ws"));
+            assert!(position("--hostlist-domains=googlevideo.com") < position("--lua-desync=wssize_first_retry"));
+            #[cfg(windows)]
+            if let Some(exe) = std::env::var_os("ZAPRET_TEST_ENGINE") {
+                use std::os::windows::process::CommandExt;
+                let out = std::process::Command::new(exe).env("__COMPAT_LAYER", "RunAsInvoker")
+                    .current_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../bin"))
+                    // Match no packets and avoid colliding with a running client's filter.
+                    .creation_flags(0x08000000).args(["--dry-run", "--wf-raw-filter=false"]).args(&args).output().unwrap();
+                assert!(out.status.success(), "Prism WS {mode:?} dry-run exited with {}\nstdout: {}\nstderr: {}",
+                    out.status, String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            }
+        }
     }
 
     /// Manual validation hook: dumps the built argument lists (one

@@ -8,6 +8,7 @@
 //! - Privilege verification and UAC self-elevation dispatch
 //! - Third-party DPI software conflict detection and resolution
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tauri::{Manager, State};
@@ -34,18 +35,26 @@ pub struct SystemStatusResponse {
     /// so the admin gate must never open there.
     pub admin_gate_applicable: bool,
     pub supervisor: SupervisorStatus,
+    pub supervisor_fresh: bool,
     pub diagnostics: DiagnosticsReport,
     pub binaries: Option<ZapretBinaries>,
     pub conflicts: Vec<ConflictItem>,
-    pub autostart_enabled: bool,
 }
 
 /// Shared application state managed by Tauri runtime.
 pub struct AppState {
+    /// Makes explicit Quit single-flight and blocks delayed autostart work.
+    pub exit_started: Arc<AtomicBool>,
+    /// Serializes engine changes and service migration with Quit. Manual
+    /// requests advance this revision even if they leave the PID unchanged.
+    pub start_gate: Arc<tokio::sync::RwLock<u32>>,
     /// Where the engine runs: in-process or attached to zapret2-svc.exe.
     /// Swapped to Remote when the GUI attaches to a running service.
     pub backend: Arc<parking_lot::RwLock<crate::svc_client::SupervisorBackend>>,
     pub diagnostics: Arc<DiagnosticsService>,
+    /// One strategy measurement owns the shared engine. Manual start/stop
+    /// and Quit remain available while its HTTP checks are in flight.
+    pub strategy_probe_lock: tokio::sync::Mutex<()>,
     pub cached_binaries: Arc<parking_lot::RwLock<CachedBinaries>>,
     /// Auxiliary long-lived processes (sidecars) managed by the app.
     /// `install_update` fails closed while any of them is active, so the
@@ -60,8 +69,19 @@ pub struct AppState {
     /// dead-man restore record the frontend turns into a notice (§4.3).
     pub classifier_lock: Arc<tokio::sync::Mutex<()>>,
     pub classifier_cancel: Arc<std::sync::atomic::AtomicBool>,
-    pub classifier_restored:
-        Arc<parking_lot::Mutex<Option<crate::engine::block_classifier::ClassifierSession>>>,
+    pub classifier_restored: parking_lot::Mutex<Option<tokio::sync::oneshot::Receiver<ClassifierSession>>>,
+}
+
+fn ensure_exit_flag_clear(exit_started: &AtomicBool) -> Result<(), String> {
+    if exit_started.load(Ordering::SeqCst) {
+        Err("APP_EXITING".into())
+    } else {
+        Ok(())
+    }
+}
+
+pub fn ensure_not_exiting(state: &AppState) -> Result<(), String> {
+    ensure_exit_flag_clear(&state.exit_started)
 }
 
 /// TTL for the resolved-binaries cache: binaries are re-discovered at most this often,
@@ -75,65 +95,76 @@ pub struct CachedBinaries {
     pub resolved_at: Option<Instant>,
 }
 
+fn cached_binaries(cache: &parking_lot::RwLock<CachedBinaries>) -> Option<ZapretBinaries> {
+    {
+        let guard = cache.read();
+        if let (Some(binaries), Some(at)) = (&guard.resolved, guard.resolved_at) {
+            if at.elapsed() < BINARIES_CACHE_TTL {
+                return Some(binaries.clone());
+            }
+        }
+    }
+    let resolved = resolve_binaries().ok();
+    *cache.write() = CachedBinaries {
+        resolved: resolved.clone(),
+        resolved_at: Some(Instant::now()),
+    };
+    resolved
+}
+
 /// Retrieves the complete status snapshot of the application.
 #[tauri::command]
 pub async fn get_system_status(state: State<'_, AppState>) -> Result<SystemStatusResponse, String> {
     let elevated = is_elevated().unwrap_or(false);
     let backend = state.backend.read().clone();
-    let supervisor_status = backend.get_status().await;
+    let (supervisor, supervisor_fresh) = backend.status_with_freshness().await;
     let diag = state.diagnostics.get_report();
 
-    // Cache resolved binaries in memory to eliminate repeated disk traversals,
-    // re-resolving when the cache entry is older than BINARIES_CACHE_TTL.
-    let binaries = {
-        let guard = state.cached_binaries.read();
-        let fresh = match (&guard.resolved, guard.resolved_at) {
-            (Some(b), Some(at)) if at.elapsed() < BINARIES_CACHE_TTL => Some(b.clone()),
-            _ => None,
-        };
-        if let Some(b) = fresh {
-            Some(b)
-        } else {
-            drop(guard);
-            let resolved = resolve_binaries().ok();
-            *state.cached_binaries.write() = CachedBinaries {
-                resolved: resolved.clone(),
-                resolved_at: Some(Instant::now()),
-            };
-            resolved
-        }
-    };
-
-    let conflicts = platform_scan_conflicts(supervisor_status.pid);
-    let autostart_enabled = crate::platform::autostart::is_autostart_enabled();
+    // Filesystem and OS process/service enumeration are synchronous. Keep the
+    // async workers available for IPC even on slow disks and busy machines.
+    let cache = state.cached_binaries.clone();
+    let pid = supervisor.pid;
+    let (binaries, conflicts) = tokio::task::spawn_blocking(move || {
+        (cached_binaries(&cache), platform_scan_conflicts(pid))
+    })
+    .await
+    .map_err(|e| format!("system status task failed: {e}"))?;
 
     Ok(SystemStatusResponse {
         is_elevated: elevated,
         admin_gate_applicable: cfg!(windows),
-        supervisor: supervisor_status,
+        supervisor,
+        supervisor_fresh,
         diagnostics: diag,
         binaries,
         conflicts,
-        autostart_enabled,
     })
 }
 
-/// Checks whether autostart on Windows logon is enabled.
+/// Account lookup and Task Scheduler COM calls can block. Don't hold up
+/// initial engine status or repeat them when listing running apps.
 #[tauri::command]
-pub async fn get_autostart_status() -> Result<bool, String> {
-    Ok(crate::platform::autostart::is_autostart_enabled())
+pub async fn get_autostart_status() -> Result<crate::platform::AutostartStatus, String> {
+    tokio::task::spawn_blocking(crate::platform::autostart_status)
+        .await
+        .map_err(|_| "AUTOSTART_NOT_VERIFIED".to_string())?
 }
 
 /// Enables or disables autostart on Windows logon.
 #[tauri::command]
 pub async fn set_autostart_status(enable: bool) -> Result<bool, String> {
-    crate::platform::autostart::set_autostart(enable)
+    tokio::task::spawn_blocking(move || crate::platform::set_autostart(enable))
+        .await
+        .map_err(|_| "AUTOSTART_NOT_VERIFIED".to_string())?
 }
 
 /// Discovers and lists all Lua DPI bypass strategies available on the host.
 #[tauri::command]
 pub async fn list_strategies() -> Result<Vec<LuaStrategy>, String> {
-    discover_strategies().map_err(|e| e.to_string())
+    tokio::task::spawn_blocking(discover_strategies)
+        .await
+        .map_err(|e| format!("strategy discovery task failed: {e}"))?
+        .map_err(|e| e.to_string())
 }
 
 /// Lightweight heartbeat response: supervisor state + elevation only.
@@ -147,16 +178,64 @@ pub struct SupervisorStatusResponse {
     /// `SystemStatusResponse::admin_gate_applicable`).
     pub admin_gate_applicable: bool,
     pub supervisor: SupervisorStatus,
+    pub supervisor_fresh: bool,
+    pub engine_revision: u32,
 }
 
-/// Retrieves the lightweight supervisor heartbeat (state + elevation).
+/// The state visible when a multi-step operation decided to act. Check it
+/// again inside the same gate as tray and window actions, before mutating.
+#[derive(Debug, serde::Deserialize)]
+pub struct EngineSnapshot {
+    pub engine_revision: u32,
+    pub state: SupervisorState,
+    pub pid: Option<u32>,
+    pub active_strategy: Option<String>,
+    #[serde(default)]
+    pub active_custom_args: bool,
+}
+
+impl EngineSnapshot {
+    fn matches(&self, revision: u32, status: &SupervisorStatus) -> bool {
+        self.engine_revision == revision && self.state == status.state && self.pid == status.pid
+            && self.active_strategy == status.active_strategy && self.active_custom_args == status.active_custom_args
+    }
+
+    async fn verify(&self, revision: u32, backend: &crate::svc_client::SupervisorBackend) -> Result<(), String> {
+        if !self.matches(revision, &live_probe_status(backend).await?) {
+            return Err("ENGINE_CHANGED".into());
+        }
+        Ok(())
+    }
+}
+
+/// Heartbeats may reuse the last good status during a brief IPC outage.
+/// Actions that might restart a process must explicitly require a live read.
 #[tauri::command]
-pub async fn get_supervisor_status(state: State<'_, AppState>) -> Result<SupervisorStatusResponse, String> {
+pub async fn get_supervisor_status(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+    live: Option<bool>,
+) -> Result<SupervisorStatusResponse, String> {
+    let live = live.unwrap_or(false);
+    // A heartbeat is display-only and should not queue behind a slow attach.
+    let guard = if live { Some(state.start_gate.read().await) } else { None };
     let backend = state.backend.read().clone();
+    // A broken request stream is discarded. A read-only handshake also
+    // lets a hidden watchdog recover without waiting for a foreground poll.
+    if let crate::svc_client::SupervisorBackend::Remote(client) = &backend {
+        client.reconnect_for_read(&app).await;
+    }
+    let (supervisor, supervisor_fresh) = if live {
+        (live_probe_status(&backend).await?, true)
+    } else {
+        backend.status_with_freshness().await
+    };
     Ok(SupervisorStatusResponse {
+        engine_revision: guard.as_deref().copied().unwrap_or_default(),
         is_elevated: is_elevated().unwrap_or(false),
         admin_gate_applicable: cfg!(windows),
-        supervisor: backend.get_status().await,
+        supervisor,
+        supervisor_fresh,
     })
 }
 
@@ -169,8 +248,40 @@ pub async fn get_supervisor_status(state: State<'_, AppState>) -> Result<Supervi
 pub async fn start_supervisor(
     strategy_id: Option<String>,
     custom_args: Option<Vec<String>>,
+    expected: Option<EngineSnapshot>,
     state: State<'_, AppState>,
     app: tauri::AppHandle,
+) -> Result<(), String> {
+    let mut revision = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if let Some(expected) = expected {
+        // A restore or watchdog switch must act on the backend it measured.
+        let backend = state.backend.read().clone();
+        expected.verify(*revision, &backend).await?;
+        return backend.start(strategy_id, custom_args).await;
+    }
+    *revision = revision.wrapping_add(1);
+    start_with_attach(&state, &app, strategy_id, custom_args).await
+}
+
+pub async fn autostart_if_idle(app: &tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let mut revision = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if *revision != 0 || state.classifier_lock.try_lock().is_err() { return Ok(()); }
+    let backend = state.backend.read().clone();
+    if matches!(live_probe_status(&backend).await?.state, SupervisorState::Stopped | SupervisorState::Error) {
+        *revision = revision.wrapping_add(1);
+        start_with_attach(&state, app, None, None).await?;
+    }
+    Ok(())
+}
+
+async fn start_with_attach(
+    state: &AppState,
+    app: &tauri::AppHandle,
+    strategy_id: Option<String>,
+    custom_args: Option<Vec<String>>,
 ) -> Result<(), String> {
     // NOTE (M-1): the fail-closed admin gate lives inside Supervisor::start()
     // itself (and inside the svc), so tray/autostart callers get the same
@@ -196,10 +307,7 @@ pub async fn start_supervisor(
                 // Re-check the local copy: it may have been (re)started
                 // while the attach was in flight.
                 tgproxy.stop_local_for_migration().await;
-                let app_clone = app.clone();
-                tokio::spawn(async move {
-                    crate::svc_client::SvcClient::forward_events(app_clone).await;
-                });
+                crate::svc_client::SvcClient::ensure_event_forwarder(app);
             }
             Err(e) => {
                 eprintln!("svc attach failed, falling back to in-process engine: {e}");
@@ -215,44 +323,60 @@ pub async fn start_supervisor(
 
 /// Stops the active `winws2.exe` instance and releases WinDivert.
 #[tauri::command]
-pub async fn stop_supervisor(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn stop_supervisor(state: State<'_, AppState>, expected: Option<EngineSnapshot>) -> Result<(), String> {
+    let mut revision = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     let backend = state.backend.read().clone();
+    if let Some(expected) = expected {
+        expected.verify(*revision, &backend).await?;
+    } else {
+        *revision = revision.wrapping_add(1);
+    }
     backend.stop().await
 }
 
 /// Retrieves the latest network probe diagnostics (YouTube TLS 1.3 & Discord).
 #[tauri::command]
-pub async fn get_probe_metrics(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
-    let report = state.diagnostics.get_report();
-    if report.youtube.status == crate::engine::probes::ProbeStatus::Checking {
-        Ok(state.diagnostics.run_probes_now().await)
-    } else {
-        Ok(report)
-    }
+pub async fn get_probe_metrics(
+    state: State<'_, AppState>,
+    targets: Option<Vec<crate::engine::probes::ProbeTarget>>,
+) -> Result<DiagnosticsReport, String> {
+    state.diagnostics.visible_report(targets).await
 }
 
 /// Forces an immediate network probe diagnostics run, with the deep
 /// YouTube body probe: the watchdog and manual refreshes must see the
-/// ~16 KB TCP freeze the light probe cannot. The 30 s polling loop
-/// keeps the light run (see `run_probes_now`).
+/// ~16 KB TCP freeze the light probe cannot. Visible screens reuse the result.
 #[tauri::command]
 pub async fn refresh_probes(state: State<'_, AppState>) -> Result<DiagnosticsReport, String> {
-    Ok(state.diagnostics.run_probes_now_deep().await)
+    state.diagnostics.run_probes_now_deep().await
+}
+
+/// A live forwarder confirms activation via `logs-source-changed` after the
+/// service has subscribed. Local views can read their snapshot immediately.
+#[tauri::command]
+pub fn set_log_stream_active(active: bool) -> bool {
+    let stream = &crate::engine::events::LOG_STREAM;
+    let changed = stream.send_if_modified(|current| {
+        if *current == active { return false; }
+        *current = active;
+        true
+    });
+    active && changed && stream.receiver_count() != 0
 }
 
 /// Retrieves all buffered logs currently in the Ring Buffer.
 #[tauri::command]
 pub async fn get_logs(state: State<'_, AppState>) -> Result<Vec<LogEntry>, String> {
     let backend = state.backend.read().clone();
-    Ok(backend.get_all_logs().await)
+    backend.recent_logs(crate::engine::supervisor::MAX_LOG_CAPACITY).await
 }
 
 /// Clears the log ring buffer.
 #[tauri::command]
-pub async fn clear_logs(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn clear_logs(state: State<'_, AppState>) -> Result<Option<u64>, String> {
     let backend = state.backend.read().clone();
-    backend.clear_logs().await;
-    Ok(())
+    backend.clear_logs().await
 }
 
 /// Relaunches the application with UAC Administrator privileges.
@@ -265,8 +389,10 @@ pub async fn relaunch_elevated() -> Result<(), String> {
 /// protecting the actively running process from accidental termination.
 #[tauri::command]
 pub async fn kill_stray_processes(state: State<'_, AppState>) -> Result<usize, String> {
+    let _guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     let backend = state.backend.read().clone();
-    let active_pid = backend.get_status().await.pid;
+    let active_pid = live_probe_status(&backend).await?.pid;
     let count = kill_stray_winws2_processes(active_pid);
     Ok(count)
 }
@@ -276,14 +402,18 @@ pub async fn kill_stray_processes(state: State<'_, AppState>) -> Result<usize, S
 pub async fn scan_conflicts(state: State<'_, AppState>) -> Result<Vec<ConflictItem>, String> {
     let backend = state.backend.read().clone();
     let pid = backend.get_status().await.pid;
-    Ok(platform_scan_conflicts(pid))
+    tokio::task::spawn_blocking(move || platform_scan_conflicts(pid))
+        .await
+        .map_err(|e| format!("conflict scan task failed: {e}"))
 }
 
 /// Terminates conflicting DPI bypass processes and stops conflicting Windows services.
 #[tauri::command]
 pub async fn resolve_conflicts(state: State<'_, AppState>) -> Result<usize, String> {
+    let _guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     let backend = state.backend.read().clone();
-    let pid = backend.get_status().await.pid;
+    let pid = live_probe_status(&backend).await?.pid;
     platform_resolve_all_conflicts(pid)
 }
 
@@ -304,9 +434,11 @@ pub async fn check_windivert_driver(
 pub async fn repair_windivert_driver(
     state: State<'_, AppState>,
 ) -> Result<crate::platform::windivert_common::WindivertRepairResult, String> {
+    let _guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     let backend = state.backend.read().clone();
-    let status = backend.get_status().await;
-    if !matches!(
+    let status = live_probe_status(&backend).await?;
+    if status.pid.is_some() || !matches!(
         status.state,
         SupervisorState::Stopped | SupervisorState::Error
     ) {
@@ -339,35 +471,101 @@ pub async fn parse_args_string(raw: String) -> Result<Vec<String>, String> {
 
 /// Full graceful shutdown for the explicit exit paths — the tray "Выход"
 /// item and `exit_app`. The X button and OS close request hide to tray by
-/// design (the bypass keeps running); only an explicit Quit tears everything
-/// down. Stops the in-process bridge and engine, then asks the svc (which
-/// owns winws + the bridge once attached) to stop both and terminate itself.
-/// The svc answers OK before it has fully stopped, so Quit waits for its
-/// endpoint to disappear rather than killing it mid-teardown. The request and
-/// the wait are bounded: a storm-starved svc runtime can wedge its pipe so the
-/// command never lands or the process never exits — only then does Quit
-/// force-kill the svc image (its Job Object takes winws with it) and sweep
-/// stray engines, before stopping the WinDivert driver. Quitting must never
-/// leave zapret2-svc + winws filtering traffic with no GUI behind.
-pub async fn graceful_exit(app: &tauri::AppHandle) {
-    // Extract owned clones first so no state/guard is held across an await —
-    // the future must stay Send for the spawned exit tasks.
+/// design; only explicit Quit tears everything down. Processes from this
+/// install are terminated and awaited before WinDivert is stopped and its
+/// final SCM state is verified. Failure leaves the GUI open for a retry.
+pub async fn graceful_exit(app: &tauri::AppHandle) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    let exit_guard = match tokio::time::timeout(Duration::from_secs(10), state.start_gate.write()).await {
+        Ok(guard) => guard,
+        Err(_) => {
+            let logger = crate::engine::logger::FileLogger::new();
+            logger.write_entry(
+                "ERROR",
+                "Quit teardown failed: a Start operation is still in progress",
+            );
+            logger.flush();
+            return Err("a Start operation is still in progress".into());
+        }
+    };
+    if state.exit_started.swap(true, Ordering::SeqCst) {
+        return Ok(());
+    }
+    drop(exit_guard);
+
+    let logger = crate::engine::logger::FileLogger::new();
+    logger.write_entry("INFO", "Quit teardown started");
+    let result = graceful_exit_inner(app, &logger).await;
+    if let Err(e) = &result {
+        state.exit_started.store(false, Ordering::SeqCst);
+        logger.write_entry("ERROR", &format!("Quit teardown failed: {e}"));
+        logger.flush();
+    }
+    result
+}
+
+async fn graceful_exit_inner(
+    app: &tauri::AppHandle,
+    logger: &crate::engine::logger::FileLogger,
+) -> Result<(), String> {
     let (tgproxy, backend) = {
         let state = app.state::<AppState>();
         let tgproxy = state.tgproxy.read().clone();
         let backend = state.backend.read().clone();
         (tgproxy, backend)
     };
+    let deadline = Instant::now() + Duration::from_secs(30);
+
+    let mut target_paths = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(parent) = exe.parent() {
+            #[cfg(windows)]
+            target_paths.push(parent.join("zapret2-svc.exe"));
+            #[cfg(not(windows))]
+            target_paths.push(parent.join("zapret2-svc"));
+        }
+    }
+    let status_before = tokio::time::timeout(Duration::from_secs(2), backend.get_status())
+        .await
+        .ok();
+    if let Some(path) = status_before.as_ref().and_then(|s| s.binary_path.as_ref()) {
+        target_paths.push(std::path::PathBuf::from(path));
+    }
+    if let Ok(binaries) = resolve_binaries() {
+        target_paths.push(binaries.winws2_exe);
+        if let Some(path) = binaries.winws_exe {
+            target_paths.push(path);
+        }
+        if let Some(path) = binaries.winws2_split_exe {
+            target_paths.push(path);
+        }
+    }
+    target_paths.sort();
+    target_paths.dedup();
+
     if !tgproxy.is_remote() {
-        let _ = tgproxy.stop().await;
+        let _ = tokio::time::timeout(Duration::from_secs(5), tgproxy.stop()).await;
     }
+
     if !backend.is_remote() {
-        let _ = backend.stop().await;
+        logger.write_entry("INFO", "Quit: stopping Local backend");
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let stop_timeout = remaining.min(Duration::from_secs(8));
+        match tokio::time::timeout(stop_timeout, backend.stop()).await {
+            Ok(Ok(())) => logger.write_entry("INFO", "Quit: Local backend stopped"),
+            Ok(Err(e)) => logger.write_entry(
+                "WARN",
+                &format!("Quit: Local backend stop failed, using path fallback: {e}"),
+            ),
+            Err(_) => logger.write_entry(
+                "WARN",
+                "Quit: Local backend stop timed out, using path fallback",
+            ),
+        }
     }
-    // Best-effort graceful svc shutdown, bounded so a wedged pipe can't hang
-    // Quit: a storm-starved svc runtime stops accepting connections, so the
-    // shutdown command may never land. Use the attached client when present,
-    // otherwise connect (covers a Local GUI while an earlier svc still runs).
+
+    // Best-effort graceful svc shutdown, bounded so a wedged pipe cannot hang
+    // Quit. A Local GUI also connects here to stop a stale detached svc.
     let graceful = async {
         let client = match &backend {
             crate::svc_client::SupervisorBackend::Remote(c) => Some(c.clone()),
@@ -382,58 +580,53 @@ pub async fn graceful_exit(app: &tauri::AppHandle) {
     };
     let _ = tokio::time::timeout(Duration::from_secs(4), graceful).await;
 
-    // The svc answers OK before it has actually finished stopping, so killing
-    // it right after the shutdown command would interrupt it mid-teardown.
-    // Wait for its endpoint to disappear: the pipe/socket is gone only once the
-    // process exits, after it stopped winws + the bridge. Bounded so a wedged
-    // svc that never exits can't hang Quit.
-    let svc_gone = {
-        let deadline = std::time::Instant::now() + Duration::from_secs(6);
-        loop {
-            if !crate::svc_client::svc_is_alive().await {
-                break true;
-            }
-            if std::time::Instant::now() >= deadline {
-                break false;
-            }
-            tokio::time::sleep(Duration::from_millis(200)).await;
+    // The svc acknowledges before it has finished stopping. Give the graceful
+    // path time to release the engine and bridge before targeted force-kill.
+    let svc_deadline = (Instant::now() + Duration::from_secs(6)).min(deadline);
+    while crate::svc_client::svc_is_alive().await {
+        if Instant::now() >= svc_deadline {
+            break;
         }
-    };
-
-    // Sweep only if the svc is still alive after the wait (wedged pipe, or it
-    // refused to die). A svc that exited cleanly already took winws with it via
-    // its Job Object, so there is nothing to kill. Force-killing the svc image
-    // closes that Job Object; the stray-engine sweep covers any orphan.
-    if !svc_gone {
-        let _ = tokio::task::spawn_blocking(|| {
-            crate::platform::process::kill_stray_svc_processes(None);
-            crate::platform::process::kill_stray_winws2_processes(None);
-        })
-        .await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
     }
-    // Let the terminated engine release its WinDivert handles before the driver
-    // service is stopped — tearing it down under a live winws blackholes traffic.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    crate::platform::process::cleanup_windivert_driver().await;
+    logger.write_entry("INFO", "Quit: svc graceful wait finished");
 
-    // Final defense-in-depth sweep at app exit: whatever the earlier exit
-    // paths did, no winws / svc engine may outlive this process while still
-    // holding the WinDivert driver — the user asked for a full quit.
-    let _ = tokio::task::spawn_blocking(|| {
-        crate::platform::process::kill_stray_winws2_processes(None);
-        crate::platform::process::kill_stray_svc_processes(None);
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("teardown deadline expired before process cleanup".into());
+    }
+    let wait = remaining.min(Duration::from_secs(5));
+    let terminated = tokio::task::spawn_blocking(move || {
+        crate::platform::process::terminate_processes_at_paths(&target_paths, wait)
     })
-    .await;
+    .await
+    .map_err(|e| format!("process cleanup task failed: {e}"))??;
+    logger.write_entry(
+        "INFO",
+        &format!("Quit: targeted process sweep finished, terminated={terminated}"),
+    );
 
+    // Only touch the driver after every owned engine/svc process has exited.
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("teardown deadline expired before WinDivert cleanup".into());
+    }
+    let driver_cleanup = crate::platform::process::cleanup_windivert_driver();
+    tokio::time::timeout(remaining.min(Duration::from_secs(12)), driver_cleanup)
+        .await
+        .map_err(|_| "WinDivert cleanup timed out".to_string())??;
+    logger.write_entry("INFO", "Quit: WinDivert cleanup verified");
+    logger.write_entry("INFO", "Quit teardown completed");
+    logger.flush();
     app.exit(0);
+    Ok(())
 }
 
 /// Exits the application cleanly, stopping the Telegram bridge, the background
 /// supervisor and WinDivert first.
 #[tauri::command]
 pub async fn exit_app(app: tauri::AppHandle) -> Result<(), String> {
-    graceful_exit(&app).await;
-    Ok(())
+    graceful_exit(&app).await
 }
 
 /// Returns all available domain/hostlist files in the lists directory.
@@ -510,7 +703,7 @@ pub async fn ping_custom_target(
 }
 
 /// Probes one strategy for real: starts the engine on it, waits until it
-/// reports Running, then probes YouTube, Discord and Discord voice through
+/// reports Running, then probes YouTube, Discord and Discord CDN through
 /// it. The engine is left running on this strategy: the caller (the
 /// auto-tune loop) moves to the next candidate or restores the original
 /// state afterwards.
@@ -523,8 +716,16 @@ pub async fn ping_custom_target(
 #[tauri::command]
 pub async fn probe_strategy(
     strategy_id: String,
+    expected: EngineSnapshot,
+    reuse_running: Option<bool>,
+    network_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::engine::probes::StrategyProbeResult, String> {
+    let _probe = state.strategy_probe_lock.try_lock().map_err(|_| "PROBE_BUSY".to_string())?;
+    let network = match crate::network::begin(network_id).await {
+        Ok(network) => network,
+        Err(e) => return Ok(probe_error_result(&strategy_id, &strategy_id, &e)),
+    };
     let strategy_name = match resolve_strategy_name(&strategy_id) {
         Some(name) => name,
         None => {
@@ -536,21 +737,22 @@ pub async fn probe_strategy(
         }
     };
 
-    let backend = state.backend.read().clone();
-    let running = match start_engine_for_probe(&backend, &strategy_id).await {
+    let diag = state.diagnostics.for_strategy().map_err(|e| e.to_string())?;
+    let (backend, running) = match start_engine_for_probe(
+        &state, &expected, &strategy_id, reuse_running.unwrap_or(false),
+    ).await {
         Ok(running) => running,
         Err(e) => return Ok(probe_error_result(&strategy_id, &strategy_name, &e)),
     };
 
-    let diag = state.diagnostics.clone();
     // Finals only (a handful of strategies): YouTube runs the deep
     // body probe so a strategy that passes the handshake but freezes
     // at ~16 KB scores Degraded instead of winning the auto-pick.
-    // The screen phase keeps the light probe (38 candidates).
+    // The screen phase keeps the light probe.
     let (yt, disc, voice) = tokio::join!(
         diag.probe_youtube_deep(),
         diag.probe_discord(),
-        diag.probe_discord_voice()
+        diag.probe_discord_cdn()
     );
 
     let score = score_of(yt.status) + score_of(disc.status) + score_of(voice.status);
@@ -564,10 +766,33 @@ pub async fn probe_strategy(
         Some(latencies.iter().sum::<u64>() / (latencies.len() as u64))
     };
 
-    let (engine_running, error) = probe_engine_state(&backend, running).await;
+    if let Err(e) = probe_engine_state(&backend, &strategy_id, running).await {
+        return Ok(probe_error_result(&strategy_id, &strategy_name, &e));
+    }
+
+    {
+        let revision = state.start_gate.read().await;
+        if *revision != expected.engine_revision || state.exit_started.load(Ordering::SeqCst) {
+            return Ok(probe_error_result(&strategy_id, &strategy_name, "ENGINE_CHANGED"));
+        }
+        let success = crate::network::StrategySuccess {
+            strategy: strategy_id.clone(),
+            youtube: yt.status == crate::engine::probes::ProbeStatus::Operational,
+            discord: disc.status == crate::engine::probes::ProbeStatus::Operational
+                && voice.status == crate::engine::probes::ProbeStatus::Operational,
+        };
+        if let Err(e) = crate::network::finish(network, Some(success)).await {
+            let mut result = probe_error_result(&strategy_id, &strategy_name, &e);
+            // The check failed after we launched this process. Preserve its
+            // ownership so cancellation can restore or stop our own engine.
+            result.engine_pid = Some(running);
+            return Ok(result);
+        }
+    }
 
     Ok(crate::engine::probes::StrategyProbeResult {
         strategy_id,
+        engine_pid: Some(running),
         strategy_name,
         youtube_status: yt.status,
         youtube_ms: yt.latency_ms,
@@ -577,23 +802,30 @@ pub async fn probe_strategy(
         voice_ms: voice.latency_ms,
         score,
         average_ping_ms,
-        engine_running,
-        error,
+        engine_running: true,
+        error: None,
     })
 }
 
-/// Screens one strategy for real, YouTube only: phase 1 of the
+/// Screens one strategy for real, YouTube Web and Discord Gateway: phase 1 of the
 /// two-phase auto-tune. Same engine discipline as probe_strategy
 /// (start, wait for Running, 1s settle, Running-at-both-ends check) —
 /// only the probe set is smaller, so a screen pass is cheaper than a
-/// full probe. Discord/voice are NOT measured here; finalists get the
+/// full probe. Video transfer and Discord CDN are not measured here. Finalists get the
 /// full probe_strategy in phase 2. Same unknown-id and start-failure
 /// rules as probe_strategy.
 #[tauri::command]
 pub async fn probe_strategy_screen(
     strategy_id: String,
+    expected: EngineSnapshot,
+    network_id: Option<String>,
     state: State<'_, AppState>,
 ) -> Result<crate::engine::probes::StrategyScreenResult, String> {
+    let _probe = state.strategy_probe_lock.try_lock().map_err(|_| "PROBE_BUSY".to_string())?;
+    let network = match crate::network::begin(network_id).await {
+        Ok(network) => network,
+        Err(e) => return Ok(screen_error_result(&strategy_id, &strategy_id, &e)),
+    };
     let strategy_name = match resolve_strategy_name(&strategy_id) {
         Some(name) => name,
         None => {
@@ -605,24 +837,33 @@ pub async fn probe_strategy_screen(
         }
     };
 
-    let backend = state.backend.read().clone();
-    let running = match start_engine_for_probe(&backend, &strategy_id).await {
+    let diag = state.diagnostics.for_strategy().map_err(|e| e.to_string())?;
+    let (backend, running) = match start_engine_for_probe(&state, &expected, &strategy_id, false).await {
         Ok(running) => running,
         Err(e) => return Ok(screen_error_result(&strategy_id, &strategy_name, &e)),
     };
 
-    let diag = state.diagnostics.clone();
-    let yt = diag.probe_youtube().await;
+    let (yt, discord) = tokio::join!(diag.probe_youtube(), diag.probe_discord());
 
-    let (engine_running, error) = probe_engine_state(&backend, running).await;
+    if let Err(e) = probe_engine_state(&backend, &strategy_id, running).await {
+        return Ok(screen_error_result(&strategy_id, &strategy_name, &e));
+    }
+    if let Err(e) = crate::network::finish(network, None).await {
+        let mut result = screen_error_result(&strategy_id, &strategy_name, &e);
+        result.engine_pid = Some(running);
+        return Ok(result);
+    }
 
     Ok(crate::engine::probes::StrategyScreenResult {
         strategy_id,
+        engine_pid: Some(running),
         strategy_name,
         youtube_status: yt.status,
         youtube_ms: yt.latency_ms,
-        engine_running,
-        error,
+        discord_status: discord.status,
+        discord_ms: discord.latency_ms,
+        engine_running: true,
+        error: None,
     })
 }
 
@@ -641,26 +882,67 @@ fn resolve_strategy_name(strategy_id: &str) -> Option<String> {
 /// Starts the engine on a strategy and waits until it reports Running
 /// (up to ~6s), then lets the WinDivert filter and conntrack settle for
 /// 1s before measuring: probing a half-initialized engine would report
-/// false Blocked. Returns whether the engine reached Running; a start
-/// failure is an Err (the caller reports it without probing).
+/// false Blocked. Only a live, matching process can be measured.
 async fn start_engine_for_probe(
-    backend: &crate::svc_client::SupervisorBackend,
+    state: &AppState,
+    expected: &EngineSnapshot,
     strategy_id: &str,
-) -> Result<bool, String> {
-    backend.start(Some(strategy_id.to_string()), None).await?;
-    let mut running = false;
-    for _ in 0..12 {
-        let status = backend.get_status().await;
-        if status.state == crate::engine::supervisor::SupervisorState::Running {
-            running = true;
-            break;
+    reuse_running: bool,
+) -> Result<(crate::svc_client::SupervisorBackend, u32), String> {
+    // Quit must wait for an in-flight launch, but never for network probes.
+    let backend = {
+        let revision = state.start_gate.write().await;
+        ensure_not_exiting(state)?;
+        let backend = state.backend.read().clone();
+        expected.verify(*revision, &backend).await?;
+        // The screen already waited for this exact process. A full check
+        // uses a fresh HTTP pool without another engine launch or delay.
+        if reuse_running {
+            return Ok((backend, confirmation_pid(expected, strategy_id)?));
         }
+        backend.start_probe(strategy_id.to_string()).await?;
+        backend
+    };
+    for _ in 0..12 {
+        let status = live_probe_status(&backend).await?;
+        if status.state == SupervisorState::Running {
+            let pid = matching_pid(&status, strategy_id)?;
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            probe_engine_state(&backend, strategy_id, pid).await?;
+            return Ok((backend, pid));
+        }
+        if status.state != SupervisorState::Starting { break; }
         tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     }
-    if running {
-        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    Err("Движок не перешёл в состояние Running".into())
+}
+
+fn confirmation_pid(expected: &EngineSnapshot, strategy_id: &str) -> Result<u32, String> {
+    if expected.state == SupervisorState::Running && !expected.active_custom_args
+        && expected.active_strategy.as_deref() == Some(strategy_id)
+    {
+        if let Some(pid) = expected.pid.filter(|pid| *pid > 0) {
+            return Ok(pid);
+        }
     }
-    Ok(running)
+    Err("ENGINE_CHANGED".into())
+}
+
+async fn live_probe_status(backend: &crate::svc_client::SupervisorBackend) -> Result<SupervisorStatus, String> {
+    use crate::svc_client::SupervisorBackend;
+    // A cached status is useful for the UI but cannot validate a probe.
+    match backend {
+        SupervisorBackend::Local(s) => Ok(s.get_status()),
+        SupervisorBackend::Remote(c) => c.get_status().await.map_err(|e| format!("SVC_UNREACHABLE: {e}")),
+    }
+}
+
+fn matching_pid(status: &SupervisorStatus, id: &str) -> Result<u32, String> {
+    if status.state == SupervisorState::Running && !status.active_custom_args
+        && status.active_strategy.as_deref() == Some(id) {
+        if let Some(pid) = status.pid { return Ok(pid); }
+    }
+    Err("Движок остановлен или выбрана другая стратегия".into())
 }
 
 /// The engine counts as measured only if it was up when probing started
@@ -669,30 +951,12 @@ async fn start_engine_for_probe(
 /// error instead of posing as a clean measurement.
 async fn probe_engine_state(
     backend: &crate::svc_client::SupervisorBackend,
-    was_running: bool,
-) -> (bool, Option<String>) {
-    let final_running = backend.get_status().await.state
-        == crate::engine::supervisor::SupervisorState::Running;
-    let engine_running = was_running && final_running;
-    let error = if engine_running {
-        None
-    } else if !was_running {
-        Some("Движок не перешёл в состояние Running".to_string())
-    } else {
-        Some("Движок остановился во время проверки".to_string())
-    };
-    (engine_running, error)
-}
-
-/// Restores the persisted last-used strategy without starting the engine.
-/// Used by the auto-tune loop when it restores a previously stopped engine:
-/// probing otherwise leaves last_strategy_id pointing at the last probed
-/// strategy, which would hijack the next tray/autostart start.
-#[tauri::command]
-pub async fn set_last_strategy(strategy_id: Option<String>) -> Result<(), String> {
-    crate::platform::settings::update_settings(|s| {
-        s.last_strategy_id = strategy_id;
-    })?;
+    id: &str,
+    pid: u32,
+) -> Result<(), String> {
+    if matching_pid(&live_probe_status(backend).await?, id)? != pid {
+        return Err("Движок перезапустился во время проверки".into());
+    }
     Ok(())
 }
 
@@ -712,6 +976,7 @@ fn probe_error_result(
     use crate::engine::probes::ProbeStatus;
     crate::engine::probes::StrategyProbeResult {
         strategy_id: strategy_id.to_string(),
+        engine_pid: None,
         strategy_name: strategy_name.to_string(),
         youtube_status: ProbeStatus::Blocked,
         youtube_ms: None,
@@ -734,9 +999,12 @@ fn screen_error_result(
     use crate::engine::probes::ProbeStatus;
     crate::engine::probes::StrategyScreenResult {
         strategy_id: strategy_id.to_string(),
+        engine_pid: None,
         strategy_name: strategy_name.to_string(),
         youtube_status: ProbeStatus::Blocked,
         youtube_ms: None,
+        discord_status: ProbeStatus::Blocked,
+        discord_ms: None,
         engine_running: false,
         error: Some(error.to_string()),
     }
@@ -857,17 +1125,22 @@ pub async fn set_accent_color(color: Option<String>) -> Result<Option<String>, S
 
 /// Returns the Telegram bridge status snapshot (local or via svc pipe).
 #[tauri::command]
-pub async fn get_tgproxy_status(state: State<'_, AppState>) -> Result<TgProxyStatus, String> {
+pub async fn get_tgproxy_status(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<TgProxyStatus, String> {
     let tgproxy = state.tgproxy.read().clone();
-    Ok(tgproxy.get_status().await)
+    if let crate::svc_client::TgproxyBackend::Remote(client) = &tgproxy {
+        client.reconnect_for_read(&app).await;
+    }
+    tgproxy.get_status().await
 }
 
 /// Starts the Telegram MTProto→WebSocket bridge (local or via svc pipe).
 #[tauri::command]
-pub async fn start_tgproxy(state: State<'_, AppState>) -> Result<(), String> {
+pub async fn start_tgproxy(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    let _start_guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     // Same svc-migration policy as the Start button: prefer the svc when
     // its binary is available so the bridge outlives the GUI.
-    ensure_tgproxy_backend(&state).await;
+    ensure_tgproxy_backend(&state, &app).await;
     let tgproxy = state.tgproxy.read().clone();
     tgproxy.start().await
 }
@@ -875,6 +1148,8 @@ pub async fn start_tgproxy(state: State<'_, AppState>) -> Result<(), String> {
 /// Stops the Telegram bridge.
 #[tauri::command]
 pub async fn stop_tgproxy(state: State<'_, AppState>) -> Result<(), String> {
+    let _guard = state.start_gate.read().await;
+    ensure_not_exiting(&state)?;
     let tgproxy = state.tgproxy.read().clone();
     tgproxy.stop().await
 }
@@ -907,6 +1182,15 @@ pub async fn set_tgproxy_mode(state: State<'_, AppState>, mode: String) -> Resul
     tgproxy.set_mode(mode).await
 }
 
+#[tauri::command]
+pub async fn set_tgproxy_routes(
+    state: State<'_, AppState>,
+    routes: crate::engine::tgproxy::TelegramRoutes,
+) -> Result<(), String> {
+    let tgproxy = state.tgproxy.read().clone();
+    tgproxy.set_routes(routes).await
+}
+
 /// Honest end-to-end test of the Telegram bridge: handshake through the
 /// listener to the Telegram DC. Returns the DC round-trip time in
 /// milliseconds. Fails with the broken step named when the chain is down.
@@ -927,7 +1211,7 @@ pub async fn set_tgproxy_lan(state: State<'_, AppState>, enabled: bool) -> Resul
 /// Migrates the Telegram-bridge backend to follow the supervisor backend:
 /// when the engine runs inside the svc, the bridge must run there too
 /// (a GUI crash must not kill either). Idempotent.
-pub async fn ensure_tgproxy_backend(state: &State<'_, AppState>) {
+async fn ensure_tgproxy_backend(state: &State<'_, AppState>, app: &tauri::AppHandle) {
     use crate::svc_client::{backend_needs_attach, ensure_svc_attached, TgproxyBackend};
     // Gate on migration actually being possible: with a Local engine and no
     // svc to move to, the bridge must be left exactly as it is (this runs on
@@ -966,8 +1250,11 @@ pub async fn ensure_tgproxy_backend(state: &State<'_, AppState>) {
             return;
         }
     };
-    if !state.tgproxy.read().is_remote() {
+    // Reattachment can replace a dead remote client with a new remote one.
+    if !matches!(&tgproxy, TgproxyBackend::Remote(old) if Arc::ptr_eq(old, &client)) {
         *state.tgproxy.write() = TgproxyBackend::Remote(client);
+        // The bridge can be the first feature to attach to the service.
+        crate::svc_client::SvcClient::ensure_event_forwarder(app);
         // A local copy may have been (re)started while the attach ran.
         tgproxy.stop_local_for_migration().await;
     }
@@ -979,13 +1266,14 @@ pub async fn ensure_tgproxy_backend(state: &State<'_, AppState>) {
 /// transport ids, names or readiness — it renders exactly this snapshot.
 #[tauri::command]
 pub async fn list_transports() -> Result<Vec<crate::engine::transport::TransportView>, String> {
-    Ok(crate::engine::transport::global_registry().list())
+    // System WARP has its own client controls, not the placeholder transport.
+    Ok(crate::engine::transport::global_registry().list().into_iter().filter(|v| v.id != "warp").collect())
 }
 
 /// Returns the currently selected transport id, if any (`None` = direct launch).
 #[tauri::command]
 pub async fn get_active_transport() -> Result<Option<String>, String> {
-    Ok(crate::platform::settings::load_settings().active_transport_id)
+    Ok(crate::platform::settings::settings_snapshot().active_transport_id.clone())
 }
 
 /// Selects the active camouflage transport.
@@ -1014,19 +1302,11 @@ pub async fn set_active_transport(transport_id: String) -> Result<(), String> {
         ));
     }
 
-    let mut settings = crate::platform::settings::load_settings();
-    if transport_id == "direct" {
-        settings.active_transport_id = None;
-    } else {
-        settings.active_transport_id = Some(transport_id.clone());
-    }
-    // Ensure a config entry exists so the UI can offer editing later.
-    settings
-        .transport_configs
-        .entry(transport_id.clone())
-        .or_insert_with(|| crate::engine::transport::TransportConfig::for_transport(&transport_id));
-    crate::platform::settings::save_settings(settings)?;
-    Ok(())
+    crate::platform::settings::update_settings(|settings| {
+        settings.active_transport_id = (transport_id != "direct").then(|| transport_id.clone());
+        settings.transport_configs.entry(transport_id.clone())
+            .or_insert_with(|| crate::engine::transport::TransportConfig::for_transport(&transport_id));
+    })
 }
 
 /// Saves a transport's config options (as a JSON string) after validating
@@ -1066,21 +1346,18 @@ pub async fn set_transport_config(
         .to_string()
     })?;
 
-    let mut settings = crate::platform::settings::load_settings();
-    let enabled = settings
-        .transport_configs
-        .get(&transport_id)
-        .map(|c| c.enabled)
-        .unwrap_or(true);
-    let config = crate::engine::transport::TransportConfig {
+    let mut config = crate::engine::transport::TransportConfig {
         transport_id: transport_id.clone(),
-        enabled,
+        enabled: true,
         options,
     };
     transport.validate_config(&config).map_err(|e| e.to_string())?;
-    settings.transport_configs.insert(transport_id, config);
-    crate::platform::settings::save_settings(settings)?;
-    Ok(())
+    crate::platform::settings::update_settings(|settings| {
+        if let Some(stored) = settings.transport_configs.get(&transport_id) {
+            config.enabled = stored.enabled;
+        }
+        settings.transport_configs.insert(transport_id, config);
+    })
 }
 
 /// Validates a transport config JSON without starting the engine, so the UI
@@ -1092,6 +1369,81 @@ pub async fn validate_transport_config(
 ) -> Result<(), String> {
     crate::engine::transport::validate_transport_config_json(&transport_id, &config_json)
         .map_err(|e| e.to_string())}
+
+// Keep this list explicit. AppSettings also contains decrypted credentials,
+// arbitrary transport JSON, personal file paths and custom network addresses.
+fn diagnostic_settings(s: &crate::platform::settings::AppSettings) -> serde_json::Value {
+    let dns_provider = match s.dns_provider.as_str() {
+        id @ ("system" | "cloudflare" | "comss" | "google" | "quad9") => id,
+        id if id.starts_with("custom:") => "custom",
+        _ => "unknown",
+    };
+    let transport = s.active_transport_id.as_deref().map(|id| {
+        crate::engine::global_registry().get(id).map_or("unknown", |t| t.id())
+    });
+    serde_json::json!({
+        "split_tunnel_mode": s.split_tunnel_mode,
+        "app_split_mode": s.app_split_mode,
+        "app_split_count": s.app_split_list.len(),
+        "dns_scope": s.dns_scope,
+        "dns_provider": dns_provider,
+        "dns_split_custom_count": s.dns_split_custom_domains.len(),
+        "auto_start_bypass": s.auto_start_bypass,
+        "notifications_enabled": s.notifications_enabled,
+        "auto_update_enabled": s.auto_update_enabled,
+        "tgproxy_enabled": s.tgproxy_enabled,
+        "tgproxy_mode": crate::engine::tgproxy::normalize_mode(&s.tgproxy_mode),
+        "tgproxy_lan": s.tgproxy_lan,
+        "tgproxy_media": s.tgproxy_routes.media,
+        "tgproxy_worker_count": s.tgproxy_routes.workers.len(),
+        "active_transport_id": transport,
+        "smart_hosts_enabled": s.smart_hosts_enabled,
+        "smart_hosts_entry_count": s.smart_hosts_entry_count,
+        "smart_hosts_last_update": s.smart_hosts_last_update,
+        "smart_hosts_partial_or_failed": s.smart_hosts_last_error.is_some(),
+        "youtube_throttle_enabled": s.youtube_throttle_enabled,
+        "youtube_asset_healing_enabled": s.youtube_asset_healing_enabled,
+        "watchdog_enabled": s.watchdog_enabled,
+        "watchdog_interval_minutes": s.watchdog_interval_minutes,
+        "auto_hostlist_enabled": s.auto_hostlist_enabled,
+        "engine_debug": s.engine_debug,
+        "monkey_driver": s.monkey_driver,
+        "quic_to_tcp": s.quic_to_tcp,
+    })
+}
+
+fn diagnostic_log_message(message: &str) -> String {
+    // A cut-off key may no longer be recognizable as 32 hex digits.
+    if message.ends_with(crate::engine::logger::TRUNCATED) {
+        return "[redacted]".into();
+    }
+    // Include neither the expanded launch line nor old Telegram links or
+    // raw key material that can remain in logs across a key rotation.
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("bypass parameters:") || lower.contains("tg://") || lower.contains("secret=")
+        || lower.contains("token=") || lower.contains("api_key=") || lower.contains("api-key=")
+        || lower.contains("password=") || lower.contains("authorization:") || lower.contains("bearer ")
+        || lower.split(|c: char| !c.is_ascii_hexdigit()).any(|s| s.len() >= 32)
+    {
+        return "[redacted]".into();
+    }
+    redact_local_paths(&message.replace(['\r', '\n'], " "))
+}
+
+fn redact_local_paths(message: &str) -> String {
+    // Unquoted paths may include spaces, punctuation and non-ASCII names.
+    // Preserve the diagnostic prefix only. A URL scheme isn't a drive letter.
+    for (index, ch) in message.char_indices() {
+        let rest = &message[index..];
+        let drive = ch.is_ascii_alphabetic()
+            && (rest[1..].starts_with(":\\") || rest[1..].starts_with(":/"))
+            && !rest[1..].starts_with("://");
+        if drive || rest.starts_with(r"\\") || rest.starts_with("/home/") || rest.starts_with("/Users/") {
+            return format!("{}[path]", &message[..index]);
+        }
+    }
+    message.to_owned()
+}
 
 /// Exports a diagnostic bundle for bug reports: app/system info, settings,
 /// active strategy, recent engine logs and the latest probe report.
@@ -1126,9 +1478,10 @@ pub async fn export_diagnostics_bundle(
     );
     let _ = writeln!(out);
 
-    // 1. Settings (no secrets are stored in AppSettings).
+    // 1. One shared settings snapshot for the entire report.
     let _ = writeln!(out, "----- settings -----");
-    match serde_json::to_string_pretty(&crate::platform::settings::load_settings()) {
+    let settings = crate::platform::settings::settings_snapshot();
+    match serde_json::to_string_pretty(&diagnostic_settings(&settings)) {
         Ok(json) => {
             let _ = writeln!(out, "{}", json);
         }
@@ -1138,47 +1491,26 @@ pub async fn export_diagnostics_bundle(
     }
     let _ = writeln!(out);
 
-    // 2. Active strategy details.
-    let _ = writeln!(out, "----- active strategy -----");
-    let settings = crate::platform::settings::load_settings();
-    let active_id = settings.last_strategy_id.clone().unwrap_or_default();
-    let _ = writeln!(
-        out,
-        "last_strategy_id: {}",
-        if active_id.is_empty() {
-            "<none>"
-        } else {
-            &active_id
+    // 2. A saved preference may differ from the running process during tuning.
+    let _ = writeln!(out, "----- supervisor -----");
+    let backend = state.backend.read().clone();
+    let _ = writeln!(out, "last_strategy_id: {}", settings.last_strategy_id.as_deref().unwrap_or("<none>"));
+    match live_probe_status(&backend).await {
+        Ok(status) => {
+            let _ = writeln!(out, "state: {:?}", status.state);
+            let _ = writeln!(out, "pid: {:?}", status.pid);
+            let active = if status.active_custom_args { "<custom arguments>" }
+                else { status.active_strategy.as_deref().unwrap_or("<none>") };
+            let _ = writeln!(out, "active_strategy: {active}");
+            let _ = writeln!(out, "last_engine_error: {:?}", status.last_engine_error);
+            let _ = writeln!(out, "app_split_enforced: {}", status.app_split_enforced);
+            let _ = writeln!(out, "split_tunnel_applied_mode: {:?}", status.split_tunnel_applied_mode);
         }
-    );
-    match crate::platform::process::discover_strategies() {
-        Ok(strategies) => {
-            if let Some(s) = strategies.iter().find(|s| s.id == active_id) {
-                let _ = writeln!(out, "name: {}", s.name);
-                let _ = writeln!(out, "engine: {}", s.engine);
-                let _ = writeln!(out, "category: {}", s.category);
-                let _ = writeln!(out, "file: {}", s.filename);
-                let _ = writeln!(out, "description: {}", s.description);
-            } else {
-                let _ = writeln!(out, "<strategy not found among discovered>");
-            }
-            let _ = writeln!(out, "discovered_count: {}", strategies.len());
-        }
-        Err(e) => {
-            let _ = writeln!(out, "<failed to discover strategies: {}>", e);
-        }
+        Err(_) => { let _ = writeln!(out, "<live status unavailable>"); }
     }
     let _ = writeln!(out);
 
-    // 3. Supervisor state.
-    let _ = writeln!(out, "----- supervisor -----");
-    let backend = state.backend.read().clone();
-    let status = backend.get_status().await;
-    let _ = writeln!(out, "state: {:?}", status.state);
-    let _ = writeln!(out, "pid: {:?}", status.pid);
-    let _ = writeln!(out);
-
-    // 4. Latest probe report (cached; does not trigger a new probe run).
+    // 3. Latest probe report (cached; does not trigger a new probe run).
     let _ = writeln!(out, "----- probes (cached) -----");
     match serde_json::to_string_pretty(&state.diagnostics.get_report()) {
         Ok(json) => {
@@ -1190,18 +1522,15 @@ pub async fn export_diagnostics_bundle(
     }
     let _ = writeln!(out);
 
-    // 5. Recent engine logs (last 200 entries).
+    // 4. Request only the tail, including over the service pipe.
     let _ = writeln!(out, "----- engine logs (last 200) -----");
-    let backend = state.backend.read().clone();
-    let logs = backend.get_all_logs().await;
-    let tail: Vec<_> = logs.iter().rev().take(200).collect();
-    if tail.is_empty() {
-        let _ = writeln!(out, "<no logs buffered>");
-    } else {
-        for entry in tail.iter().rev() {
-            let single_line = entry.message.replace('\n', " ");
+    match backend.recent_logs(200).await {
+        Err(_) => { let _ = writeln!(out, "<log service unavailable>"); }
+        Ok(logs) if logs.is_empty() => { let _ = writeln!(out, "<no logs buffered>"); }
+        Ok(logs) => for entry in logs {
+            let single_line = diagnostic_log_message(&entry.message);
             let _ = writeln!(out, "[{}] [{}] {}", entry.timestamp, entry.level, single_line);
-        }
+        },
     }
 
     std::fs::write(&path, out).map_err(|e| format!("Failed to write bundle: {}", e))?;
@@ -1224,17 +1553,26 @@ pub async fn set_split_tunnel_mode(
 pub async fn run_auto_doctor(
     state: State<'_, AppState>,
 ) -> Result<crate::platform::doctor::DoctorReport, String> {
+    let _guard = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
     let backend = state.backend.read().clone();
-    let status = backend.get_status().await;
+    let status = live_probe_status(&backend).await?;
     // Never let the doctor tear the WinDivert driver down from under a running engine.
-    let engine_running = status.state == SupervisorState::Running;
+    let engine_running = status.pid.is_some() || !matches!(status.state, SupervisorState::Stopped | SupervisorState::Error);
     Ok(crate::platform::doctor::run_auto_doctor(status.pid, engine_running).await)
 }
 
 /// Retrieves DNS status and available providers.
 #[tauri::command]
 pub async fn get_dns_status() -> Result<crate::platform::dns::DnsStatus, String> {
-    crate::platform::dns::get_dns_status()
+    dns_operation(crate::platform::dns::get_dns_status).await
+}
+
+async fn dns_operation<T: Send + 'static>(f: impl FnOnce() -> Result<T, String> + Send + 'static)
+    -> Result<T, String> {
+    static DNS_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _guard = DNS_LOCK.lock().await;
+    tauri::async_runtime::spawn_blocking(f).await.map_err(|e| e.to_string())?
 }
 
 /// Configures system DNS on the active network adapter or selective Split-DNS via NRPT.
@@ -1243,7 +1581,7 @@ pub async fn set_system_dns(
     provider_id: String,
     scope: Option<String>,
 ) -> Result<crate::platform::dns::DnsStatus, String> {
-    crate::platform::dns::set_system_dns(&provider_id, scope.as_deref())
+    dns_operation(move || crate::platform::dns::set_system_dns(&provider_id, scope.as_deref())).await
 }
 
 /// Adds a user-defined DNS resolver (name + IPv4 addresses).
@@ -1253,13 +1591,13 @@ pub async fn add_custom_dns(
     primary: String,
     secondary: String,
 ) -> Result<crate::platform::dns::DnsStatus, String> {
-    crate::platform::dns::add_custom_dns(&name, &primary, &secondary)
+    dns_operation(move || crate::platform::dns::add_custom_dns(&name, &primary, &secondary)).await
 }
 
 /// Removes a user-defined DNS resolver by its id.
 #[tauri::command]
 pub async fn remove_custom_dns(id: String) -> Result<crate::platform::dns::DnsStatus, String> {
-    crate::platform::dns::remove_custom_dns(&id)
+    dns_operation(move || crate::platform::dns::remove_custom_dns(&id)).await
 }
 
 /// Lists running applications for per-app split tunneling selection.
@@ -1323,21 +1661,21 @@ pub async fn get_split_dns_domains() -> Result<SplitDnsDomains, String> {
             .iter()
             .map(|s| s.to_string())
             .collect(),
-        custom: crate::platform::settings::load_settings().dns_split_custom_domains,
+        custom: crate::platform::settings::settings_snapshot().dns_split_custom_domains.clone(),
     })
 }
 
 /// Adds a custom domain to the Split-DNS list.
 #[tauri::command]
 pub async fn add_split_dns_domain(domain: String) -> Result<SplitDnsDomains, String> {
-    crate::platform::dns::add_split_dns_domain(&domain)?;
+    dns_operation(move || crate::platform::dns::add_split_dns_domain(&domain)).await?;
     get_split_dns_domains().await
 }
 
 /// Removes a custom domain from the Split-DNS list.
 #[tauri::command]
 pub async fn remove_split_dns_domain(domain: String) -> Result<SplitDnsDomains, String> {
-    crate::platform::dns::remove_split_dns_domain(&domain)?;
+    dns_operation(move || crate::platform::dns::remove_split_dns_domain(&domain)).await?;
     get_split_dns_domains().await
 }
 
@@ -1389,7 +1727,7 @@ pub async fn set_smart_hosts_sources(
         s.smart_hosts_sources = filtered;
     })?;
     // Re-apply with the new source set if currently enabled.
-    if crate::platform::settings::load_settings().smart_hosts_enabled {
+    if crate::platform::settings::settings_snapshot().smart_hosts_enabled {
         crate::platform::smart_hosts::refresh_smart_hosts().await
     } else {
         Ok(crate::platform::smart_hosts::status())
@@ -1404,7 +1742,7 @@ pub async fn set_smart_hosts_adblock(
     crate::platform::settings::update_settings(|s| {
         s.smart_hosts_include_adblock = include;
     })?;
-    if crate::platform::settings::load_settings().smart_hosts_enabled {
+    if crate::platform::settings::settings_snapshot().smart_hosts_enabled {
         crate::platform::smart_hosts::refresh_smart_hosts().await
     } else {
         Ok(crate::platform::smart_hosts::status())
@@ -1426,7 +1764,7 @@ pub async fn set_youtube_throttle_enabled(
     crate::platform::settings::update_settings(|s| {
         s.youtube_throttle_enabled = enabled;
     })?;
-    if crate::platform::settings::load_settings().smart_hosts_enabled {
+    if crate::platform::settings::settings_snapshot().smart_hosts_enabled {
         crate::platform::smart_hosts::refresh_smart_hosts().await
     } else {
         Ok(crate::platform::smart_hosts::status())
@@ -1441,6 +1779,33 @@ pub async fn set_youtube_throttle_enabled(
 pub async fn run_youtube_throttle_check(
 ) -> Result<crate::engine::youtube_probe::YoutubeCheckResult, String> {
     Ok(crate::engine::youtube_probe::run_youtube_throttle_check().await)
+}
+
+/// Toggles the YouTube asset-host repair («починка превьюшек»): pins
+/// dead ytimg/ggpht hosts to a measured working Google frontend via
+/// hosts. Applied only while smart hosts itself is enabled.
+#[tauri::command]
+pub async fn set_youtube_asset_healing_enabled(
+    enabled: bool,
+) -> Result<crate::platform::smart_hosts::SmartHostsStatus, String> {
+    crate::platform::settings::update_settings(|s| {
+        s.youtube_asset_healing_enabled = enabled;
+    })?;
+    if crate::platform::settings::settings_snapshot().smart_hosts_enabled {
+        crate::platform::smart_hosts::refresh_smart_hosts().await
+    } else {
+        Ok(crate::platform::smart_hosts::status())
+    }
+}
+
+/// Runs the asset-host check: probes every known ytimg/ggpht host,
+/// heals the dead ones from a measured pool of working frontend
+/// addresses, records the pins and (lane + smart hosts on) applies the
+/// updated hosts section. With the lane off the check is diagnostic only.
+#[tauri::command]
+pub async fn run_youtube_asset_check(
+) -> Result<crate::engine::youtube_assets::AssetCheckResult, String> {
+    Ok(crate::engine::youtube_assets::run_youtube_asset_check().await)
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
@@ -1515,12 +1880,16 @@ pub async fn download_update(app: tauri::AppHandle) -> Result<String, String> {
 /// copy fallback are disk-heavy and must not stall the async runtime.
 #[tauri::command]
 pub async fn install_update(state: State<'_, AppState>) -> Result<(), String> {
-    // Fail fast when the engine is running: installing over a live engine
-    // (local or svc) would rename files out from under it.
+    // Keep tray starts and delayed restores out until the installer has
+    // handed off or failed, including if the caller drops the IPC future.
+    let guard = state.start_gate.clone().write_owned().await;
+    ensure_not_exiting(&state)?;
+    if state.classifier_lock.try_lock().is_err() { return Err("ENGINE_RUNNING".into()); }
     let backend = state.backend.read().clone();
-    let engine_state = backend.get_status().await.state;
+    let engine_state = live_probe_status(&backend).await?.state;
     let sidecars = state.sidecars.clone();
     tokio::task::spawn_blocking(move || {
+        let _guard = guard;
         crate::platform::updater::install_update(engine_state, &sidecars)
     })
     .await
@@ -1590,8 +1959,8 @@ pub fn window_start_dragging(window: tauri::Window) -> Result<(), String> {
 
 /// Hides the window to system tray.
 #[tauri::command]
-pub fn window_close(window: tauri::Window) -> Result<(), String> {
-    window.hide().map_err(|e| e.to_string())
+pub fn window_close(window: tauri::WebviewWindow) -> Result<(), String> {
+    crate::gui_instance::hide(&window).map_err(|e| e.to_string())
 }
 
 // ---------------------------------------------------------------------------
@@ -1604,7 +1973,6 @@ use crate::engine::block_classifier::orchestrate::{
 use crate::engine::block_classifier::{
     ClassifierSession, ClassifierStage, ClassifierTimeouts, Diagnosis,
 };
-use std::sync::atomic::Ordering;
 use tauri::Emitter;
 
 /// Frontend sentinel: another classification is already running.
@@ -1638,7 +2006,7 @@ async fn resolve_classifier_target(
         "youtube" => return Ok(known("www.youtube.com", "YouTube", SysProbe::Youtube)),
         "discord" => return Ok(known("discord.com", "Discord", SysProbe::Discord)),
         "discord_voice" => {
-            return Ok(known("discord.media", "Discord Voice", SysProbe::DiscordVoice))
+            return Ok(known("cdn.discordapp.com", "Discord CDN", SysProbe::DiscordCdn))
         }
         "telegram" => return Ok(known("web.telegram.org", "Telegram", SysProbe::Telegram)),
         "twitter" => return Ok(known("x.com", "X (Twitter)", SysProbe::Twitter)),
@@ -1752,16 +2120,25 @@ pub async fn classify_target(
     state: State<'_, AppState>,
     target: String,
     target_name: Option<String>,
+    expected: EngineSnapshot,
 ) -> Result<Diagnosis, String> {
     let _guard = state
         .classifier_lock
         .try_lock()
         .map_err(|_| CLASSIFIER_BUSY.to_string())?;
-    let ct = resolve_classifier_target(&target, target_name).await?;
     state.classifier_cancel.store(false, Ordering::SeqCst);
+    let ct = resolve_classifier_target(&target, target_name).await?;
 
+    let revision = state.start_gate.write().await;
+    ensure_not_exiting(&state)?;
+    if state.classifier_cancel.load(Ordering::SeqCst) {
+        return Err(CLASSIFIER_CANCELLED.into());
+    }
     let backend = state.backend.read().clone();
-    let status = backend.get_status().await;
+    let status = live_probe_status(&backend).await?;
+    if !expected.matches(*revision, &status) {
+        return Err("ENGINE_CHANGED".into());
+    }
     let (was_running, strategy_id) = match status.state {
         SupervisorState::Running => (
             true,
@@ -1805,6 +2182,9 @@ pub async fn classify_target(
                 e
             ));
         }
+    }
+    drop(revision);
+    if was_running {
         // Let the filter actually drop before measuring the raw path.
         tokio::time::sleep(Duration::from_millis(700)).await;
     }
@@ -1822,37 +2202,27 @@ pub async fn classify_target(
     )
     .await;
 
-    // The engine is restored in EVERY outcome — verdict, deadline,
-    // cancel (§4.1). The dead-man record is removed ONLY when the
-    // engine is verifiably back (start succeeded, or it turns out to
-    // be running already). If the restore failed, the record STAYS:
-    // the startup recovery retries it on the next launch (§4.3), and
-    // the user gets an honest error instead of a verdict implying
-    // everything is back to normal while the bypass is down.
-    let mut engine_back = !was_running;
-    if was_running {
-        match backend.start(strategy_id.clone(), None).await {
-            Ok(()) => engine_back = true,
-            Err(e) => {
-                eprintln!(
-                    "[classifier] engine restore after classification failed: {}",
-                    e
-                );
-                if backend.get_status().await.state == SupervisorState::Running {
-                    engine_back = true;
-                }
-            }
-        }
+    // A tray action during the network checks supersedes this session,
+    // including an explicit stop while the engine was already paused.
+    let revision = state.start_gate.write().await;
+    if *revision != expected.engine_revision || state.exit_started.load(Ordering::SeqCst) {
+        clear_classifier_session()?;
+        return Err(CLASSIFIER_CANCELLED.into());
     }
-    if !engine_back {
+    let backend = state.backend.read().clone();
+    let current = live_probe_status(&backend).await?;
+    if matches!(current.state, SupervisorState::Starting | SupervisorState::Stopping | SupervisorState::Running) {
+        clear_classifier_session()?;
+        return Err("ENGINE_CHANGED".into());
+    }
+    if was_running && !restore_classifier_engine(&backend, strategy_id).await {
         return Err(
             "Проверка завершена, но обход не удалось включить обратно. Включите его вручную на главном экране — а при следующем запуске приложение попробует вернуть его само"
                 .to_string(),
         );
     }
-    let _ = crate::platform::settings::update_settings(|s| {
-        s.classifier_session = None;
-    });
+    clear_classifier_session()?;
+    drop(revision);
 
     match outcome {
         Ok(d) => {
@@ -1873,6 +2243,24 @@ pub async fn classify_target(
     }
 }
 
+fn clear_classifier_session() -> Result<(), String> {
+    crate::platform::settings::update_settings(|s| s.classifier_session = None)
+}
+
+async fn restore_classifier_engine(
+    backend: &crate::svc_client::SupervisorBackend,
+    strategy_id: Option<String>,
+) -> bool {
+    if let Err(error) = backend.start(strategy_id.clone(), None).await {
+        eprintln!("[classifier] restore start failed: {error}");
+    }
+    // An accepted start may be a no-op. Never consume a recovery record
+    // on the basis of a cached running status or a successful IPC write.
+    matches!(live_probe_status(backend).await, Ok(st) if st.state == SupervisorState::Running
+        && st.pid.is_some_and(|pid| pid > 0) && !st.active_custom_args
+        && (strategy_id.is_none() || st.active_strategy == strategy_id))
+}
+
 /// Requests cancellation of the running classification cycle. The
 /// cycle stops between legs, restores the engine, and resolves with
 /// the CLASSIFIER_CANCELLED sentinel — the UI just drops the progress.
@@ -1888,7 +2276,13 @@ pub async fn cancel_classify_target(state: State<'_, AppState>) -> Result<(), St
 pub async fn take_classifier_restored(
     state: State<'_, AppState>,
 ) -> Result<Option<ClassifierSession>, String> {
-    Ok(state.classifier_restored.lock().take())
+    // The first read can precede service attachment. Wait without holding a
+    // lock. Dropping the sender on any early return means there is no notice.
+    let recovery = state.classifier_restored.lock().take();
+    Ok(match recovery {
+        Some(receiver) => receiver.await.ok(),
+        None => None,
+    })
 }
 
 /// Dead-man recovery at app start (§4.3), spawned from main's setup
@@ -1902,44 +2296,141 @@ pub async fn take_classifier_restored(
 /// frontend must not announce a restore that did not happen.
 pub async fn restore_classifier_session_at_startup(
     backend: Arc<parking_lot::RwLock<crate::svc_client::SupervisorBackend>>,
-    restored: Arc<parking_lot::Mutex<Option<ClassifierSession>>>,
+    restored: tokio::sync::oneshot::Sender<ClassifierSession>,
 ) {
-    let session = match crate::platform::settings::load_settings().classifier_session {
+    let session = match crate::platform::settings::settings_snapshot().classifier_session.clone() {
         Some(s) => s,
         None => return,
     };
     let backend = backend.read().clone();
-    let mut engine_back = !session.was_engine_running;
     if session.was_engine_running {
-        let status = backend.get_status().await;
-        if status.state == SupervisorState::Running {
-            engine_back = true;
-        } else {
-            match backend.start(session.strategy_id.clone(), None).await {
-                Ok(()) => {
-                    eprintln!(
-                        "[classifier] restored engine after interrupted classification of {}",
-                        session.target
-                    );
-                    engine_back = true;
-                }
-                Err(e) => eprintln!(
-                    "[classifier] failed to restore engine after interrupted classification: {}; record kept, will retry on next launch",
-                    e
-                ),
+        let Ok(status) = live_probe_status(&backend).await else { return };
+        match status.state {
+            SupervisorState::Running => {
+                // Someone already took over. Don't claim we restored a preset.
+                let _ = clear_classifier_session();
+                return;
             }
+            SupervisorState::Stopped | SupervisorState::Error => {
+                if !restore_classifier_engine(&backend, session.strategy_id.clone()).await { return; }
+            }
+            _ => return,
         }
     }
-    if engine_back {
-        let _ = crate::platform::settings::update_settings(|s| {
-            s.classifier_session = None;
-        });
-        *restored.lock() = Some(session);
+    if clear_classifier_session().is_ok() && session.was_engine_running {
+        let _ = restored.send(session);
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn confirmation_requires_the_screened_preset_and_a_live_process() {
+        let original = || EngineSnapshot {
+            engine_revision: 7, state: SupervisorState::Running, pid: Some(52),
+            active_strategy: Some("preset".into()), active_custom_args: false,
+        };
+        assert_eq!(confirmation_pid(&original(), "preset").unwrap(), 52);
+        assert_eq!(confirmation_pid(&original(), "other").unwrap_err(), "ENGINE_CHANGED");
+        for state in [SupervisorState::Stopped, SupervisorState::Starting,
+                      SupervisorState::Stopping, SupervisorState::Error] {
+            let mut changed = original();
+            changed.state = state;
+            assert!(confirmation_pid(&changed, "preset").is_err());
+        }
+        for pid in [None, Some(0)] {
+            let mut changed = original();
+            changed.pid = pid;
+            assert!(confirmation_pid(&changed, "preset").is_err());
+        }
+        let mut changed = original();
+        changed.active_custom_args = true;
+        assert!(confirmation_pid(&changed, "preset").is_err());
+    }
+
+    #[test]
+    fn diagnostic_bundle_omits_private_settings_and_old_bridge_keys() {
+        let mut settings = crate::platform::settings::AppSettings::default();
+        settings.tgproxy_secret = "private-current-key".into();
+        settings.tgproxy_routes.workers.push("private-worker.test".into());
+        settings.app_split_list.push("private-program.exe".into());
+        settings.dns_provider = "custom:private-server".into();
+        settings.active_transport_id = Some("private-transport".into());
+        settings.dns_split_custom_domains.push("private-host.test".into());
+        settings.transport_configs.insert("demo".into(), serde_json::from_value(
+            serde_json::json!({"options": {"key": "private-config"}})
+        ).unwrap());
+        let exported = diagnostic_settings(&settings);
+        assert!(!exported.to_string().contains("private-"));
+        assert_eq!(exported["tgproxy_worker_count"], 1);
+        assert_eq!(exported["app_split_count"], 1);
+        assert_eq!(exported["dns_provider"], "custom");
+        for message in ["Bypass parameters: --path=private", "TG://proxy?server=private",
+                        "old key dd0123456789ABCDEF0123456789ABCDEF", "header Authorization: Bearer private"] {
+            assert_eq!(diagnostic_log_message(message), "[redacted]");
+        }
+        let partial = format!("old key dd0123456789{}", crate::engine::logger::TRUNCATED);
+        assert_eq!(diagnostic_log_message(&partial), "[redacted]");
+        assert_eq!(diagnostic_log_message("Error 177\nStopped"), "Error 177 Stopped");
+        assert_eq!(redact_local_paths(r"failed at C:\Users\Alice\zapret2\config.json"), "failed at [path]");
+        assert_eq!(redact_local_paths("failed at /home/alice/zapret2/config.json"), "failed at [path]");
+        assert_eq!(redact_local_paths(r"Ошибка 5 в C:\Users\Иван Петров\data"), "Ошибка 5 в [path]");
+        assert_eq!(redact_local_paths(r"Failed at \\nas\Alice Smith\data"), "Failed at [path]");
+        assert_eq!(redact_local_paths("HTTP 503 https://example.org/"), "HTTP 503 https://example.org/");
+    }
+
+    #[test]
+    fn engine_snapshot_rejects_manual_changes_even_with_the_same_pid() {
+        let mut status: SupervisorStatus = serde_json::from_str(r#"{
+            "state":"running", "active_strategy":"preset", "pid":52,
+            "uptime_secs":1, "total_logs_buffered":0
+        }"#).unwrap();
+        let expected = EngineSnapshot {
+            engine_revision: 7, state: SupervisorState::Running, pid: Some(52),
+            active_strategy: Some("preset".into()), active_custom_args: false,
+        };
+        status.uptime_secs += 3;
+        assert!(expected.matches(7, &status));
+        assert!(!expected.matches(8, &status));
+        status.active_custom_args = true;
+        assert!(!expected.matches(7, &status));
+        status.active_custom_args = false;
+        status.pid = Some(53);
+        assert!(!expected.matches(7, &status));
+        status.pid = Some(52);
+        status.active_strategy = Some("other".into());
+        assert!(!expected.matches(7, &status));
+    }
+
+    #[test]
+    fn exit_flag_fails_closed_for_start() {
+        let exiting = AtomicBool::new(false);
+        assert!(ensure_exit_flag_clear(&exiting).is_ok());
+        exiting.store(true, Ordering::SeqCst);
+        assert_eq!(ensure_exit_flag_clear(&exiting).unwrap_err(), "APP_EXITING");
+    }
+
+    #[tokio::test]
+    async fn quit_waits_for_inflight_start_then_fails_closed() {
+        let gate = Arc::new(tokio::sync::RwLock::new(0u32));
+        let exiting = Arc::new(AtomicBool::new(false));
+        let start_guard = gate.write().await;
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let quit_gate = gate.clone();
+        let quit_exit = exiting.clone();
+        tokio::spawn(async move {
+            let _quit_guard = quit_gate.write().await;
+            quit_exit.store(true, Ordering::SeqCst);
+            let _ = tx.send(());
+        });
+        tokio::task::yield_now().await;
+        assert!(!exiting.load(Ordering::SeqCst));
+        drop(start_guard);
+        rx.await.unwrap();
+        assert_eq!(ensure_exit_flag_clear(&exiting).unwrap_err(), "APP_EXITING");
+    }
 
     #[test]
     fn test_window_unmaximize_method_exists() {

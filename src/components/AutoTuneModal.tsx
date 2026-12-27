@@ -1,12 +1,12 @@
 import React, { useState, useCallback, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
-import { Sparkles, Zap, Loader2, X, HelpCircle } from "lucide-react";
+import { Sparkles, Zap, Loader2, X, HelpCircle, RotateCw } from "lucide-react";
 import { invoke } from "@tauri-apps/api/core";
 import {
+  EngineSnapshot,
   ProbeStatus,
   StrategyProbeResult,
   StrategyScreenResult,
-  SupervisorStatusResponse,
 } from "../types";
 import { ClassifierModal, ClassifierTargetRequest } from "./ClassifierModal";
 import { ProbeStatusBadge } from "./ProbeStatusBadge";
@@ -14,14 +14,21 @@ import { shouldOfferClassifier } from "../utils/classifier";
 import { NavTab } from "./Sidebar";
 import { useI18n } from "../i18n";
 import { formatErrorMessage } from "../utils/error";
+import { preferCandidate, readNetwork } from '../utils/network';
 import {
+  installedCandidates,
+  afterProbe,
+  liveStatus,
+  ownsEngine,
+  restoreAfterCycle,
+  runningPreset,
+  sameRun,
   isProbeCycleRunning,
   setAutoTuneModalOpenFlag,
   setProbeCycleRunning,
 } from "../utils/watchdog";
 
-// Candidates probed in order. Custom user profiles are out of scope for
-// the first slice: these cover the shipped engines. The three new winws2
+// Built-in order. installedCandidates appends saved custom profiles. The winws2
 // lua presets (yt4k, discord-light, tspu-max) are included; sites-light
 // is deliberately left out: the weakest tier cannot win YouTube/Discord
 // probes, it is a manual pick for weak hardware.
@@ -38,8 +45,18 @@ export const AUTO_TUNE_CANDIDATES = [
   "tspu-max",
   "extsplit",
   "firstbyte",
+  "prism",
+  "orbit",
+  "clone",
   "syndata",
   "ipfrag",
+  // YouTube WS: resets the first googlevideo connection and shrinks
+  // the retry's window so the server has to fragment its replies. It
+  // costs speed by design, so it is probed only after the presets that
+  // do not, and it will not win probes that do not measure video
+  // download specifically.
+  "wssize",
+  "prism-ws",
   // Imported kinlay0 strategies: new techniques, probed after the
   // proven candidates — they exist for providers where the whole
   // standard pool fails.
@@ -77,15 +94,44 @@ export const AUTO_TUNE_CANDIDATES = [
   "kinlay0-circular1",
 ];
 
-/** Finalists for phase 2: the full probe set runs only on these. */
-export const AUTO_TUNE_FINALIST_LIMIT = 8;
+export type AutoTuneGoal = 'youtube' | 'discord' | 'all';
+export const AUTO_TUNE_DEFAULT_GOAL: AutoTuneGoal = 'all';
 
-// Screen-phase ranking: a transliteration of the canonical ordering in
-// Rust (probes.rs: screen_status_rank / compare_screen_results /
-// select_finalists), kept in sync by comment — the loop runs here, so
-// the comparator must live here too. Reachable YouTube first, lower
-// latency breaks ties; a screen is viable only when the engine really
-// ran and YouTube was reachable through it.
+function statusScore(status: ProbeStatus): number {
+  return status === 'operational' ? 2 : status === 'degraded' ? 1 : 0;
+}
+
+export function probeGoalScore(result: StrategyProbeResult, goal: AutoTuneGoal): number {
+  return goal === 'youtube' ? statusScore(result.youtube_status)
+    : goal === 'discord' ? statusScore(result.discord_status) + statusScore(result.voice_status)
+    : statusScore(result.youtube_status) + statusScore(result.discord_status) + statusScore(result.voice_status);
+}
+
+export function AutoTuneGoalSelect({ value, onChange, disabled }: {
+  value: AutoTuneGoal;
+  onChange: (goal: AutoTuneGoal) => void;
+  disabled?: boolean;
+}) {
+  const { t } = useI18n();
+  return <label className="flex flex-wrap items-center gap-1.5 text-[11px] text-ink3">
+    <span>{t.diagnostics.autoTuneGoalLabel}</span>
+    <select value={value} disabled={disabled}
+      onChange={event => onChange(event.target.value as AutoTuneGoal)}
+      className="rounded-control border border-line bg-cardin px-2 py-1 text-xs text-ink2 disabled:opacity-50">
+      <option value="all">{t.diagnostics.autoTuneGoalAll}</option>
+      <option value="youtube">{t.diagnostics.autoTuneGoalYoutube}</option>
+      <option value="discord">{t.diagnostics.autoTuneGoalDiscord}</option>
+    </select>
+  </label>;
+}
+
+/** Ranked finalists after screening, in addition to early confirmations. */
+export const AUTO_TUNE_FINALIST_LIMIT = 8;
+/** Confirm a few viable screens before scanning the entire candidate pool. */
+const AUTO_TUNE_EARLY_CONFIRM_LIMIT = 3;
+
+// Either service may qualify a candidate for 'all'; a specific goal only
+// ranks its own screen. Providers can restrict the services independently.
 function screenStatusRank(status: ProbeStatus): number {
   switch (status) {
     case "operational":
@@ -97,34 +143,64 @@ function screenStatusRank(status: ProbeStatus): number {
   }
 }
 
-function compareScreenResults(a: StrategyScreenResult, b: StrategyScreenResult): number {
+function compareScreenResults(a: StrategyScreenResult, b: StrategyScreenResult, goal: AutoTuneGoal): number {
+  const statuses = (result: StrategyScreenResult) => goal === 'youtube' ? [result.youtube_status]
+    : goal === 'discord' ? [result.discord_status] : [result.youtube_status, result.discord_status];
+  const rank = (result: StrategyScreenResult) => statuses(result).reduce((sum, status) => sum + screenStatusRank(status), 0);
+  const latency = (result: StrategyScreenResult) => {
+    const metrics = goal === 'youtube' ? [[result.youtube_status, result.youtube_ms]]
+      : goal === 'discord' ? [[result.discord_status, result.discord_ms]]
+      : [[result.youtube_status, result.youtube_ms], [result.discord_status, result.discord_ms]];
+    const values = metrics.filter(([status, ms]) => screenStatusRank(status as ProbeStatus) < 2 && typeof ms === 'number')
+      .map(([, ms]) => ms as number);
+    return values.length ? Math.floor(values.reduce((sum, ms) => sum + ms, 0) / values.length) : Number.MAX_SAFE_INTEGER;
+  };
   return (
-    screenStatusRank(a.youtube_status) - screenStatusRank(b.youtube_status) ||
-    (a.youtube_ms ?? Number.MAX_SAFE_INTEGER) - (b.youtube_ms ?? Number.MAX_SAFE_INTEGER)
+    rank(a) - rank(b) || latency(a) - latency(b)
   );
 }
 
-function isViableScreen(r: StrategyScreenResult): boolean {
+function measured(result: StrategyScreenResult): boolean {
+  return result.engine_running && result.error == null;
+}
+
+function isViableScreen(r: StrategyScreenResult, goal: AutoTuneGoal = AUTO_TUNE_DEFAULT_GOAL): boolean {
   return (
-    r.engine_running &&
-    r.error == null &&
-    (r.youtube_status === "operational" || r.youtube_status === "degraded")
+    measured(r) &&
+    (goal === 'youtube' ? [r.youtube_status] : goal === 'discord' ? [r.discord_status]
+      : [r.youtube_status, r.discord_status]).some(status => status === 'operational' || status === 'degraded')
   );
 }
 
 function selectFinalists(
   screened: StrategyScreenResult[],
-  limit: number = AUTO_TUNE_FINALIST_LIMIT
+  limit: number = AUTO_TUNE_FINALIST_LIMIT,
+  goal: AutoTuneGoal = AUTO_TUNE_DEFAULT_GOAL,
 ): StrategyScreenResult[] {
-  return [...screened].filter(isViableScreen).sort(compareScreenResults).slice(0, limit);
+  return [...screened].filter(result => isViableScreen(result, goal)).sort((a, b) => compareScreenResults(a, b, goal)).slice(0, limit);
 }
 
-/** A perfect full score: all three probes Operational (2 points each). */
-function isPerfectProbeResult(res: StrategyProbeResult): boolean {
-  return res.score === 6 && res.engine_running;
+function confirmsGoal(res: StrategyProbeResult, goal: AutoTuneGoal): boolean {
+  if (!measured(res)) return false;
+  return goal === 'youtube' ? res.youtube_status === 'operational'
+    : goal === 'discord' ? res.discord_status === 'operational' && res.voice_status === 'operational'
+    : res.youtube_status === 'operational' && res.discord_status === 'operational' && res.voice_status === 'operational';
+}
+
+function compareGoalResults(a: StrategyProbeResult, b: StrategyProbeResult, goal: AutoTuneGoal): number {
+  const latency = (result: StrategyProbeResult) => {
+    const metrics = goal === 'youtube' ? [[result.youtube_status, result.youtube_ms]]
+      : goal === 'discord' ? [[result.discord_status, result.discord_ms], [result.voice_status, result.voice_ms]]
+      : [[result.youtube_status, result.youtube_ms], [result.discord_status, result.discord_ms], [result.voice_status, result.voice_ms]];
+    const values = metrics.filter(([status, ms]) => (status === 'operational' || status === 'degraded') && typeof ms === 'number')
+      .map(([, ms]) => ms as number);
+    return values.length ? values.reduce((sum, value) => sum + value, 0) / values.length : Number.MAX_SAFE_INTEGER;
+  };
+  return Number(measured(b)) - Number(measured(a)) || probeGoalScore(b, goal) - probeGoalScore(a, goal) || latency(a) - latency(b);
 }
 
 export interface UseAutoTuneOptions {
+  goal?: AutoTuneGoal;
   onSelectAndStartStrategy?: (strategyId: string) => void;
   onNavigateTab?: (tab: NavTab) => void;
   /** Sink for user-initiated action errors (auto-tune pre-check failures). */
@@ -148,6 +224,7 @@ export interface UseAutoTuneResult {
  * utils/watchdog keeps two cycles from ever interleaving.
  */
 export function useAutoTune({
+  goal = AUTO_TUNE_DEFAULT_GOAL,
   onSelectAndStartStrategy,
   onNavigateTab,
   onError,
@@ -168,13 +245,15 @@ export function useAutoTune({
     id: string;
   } | null>(null);
   const [probeResults, setProbeResults] = useState<StrategyProbeResult[] | null>(null);
+  // Keep the measured goal with the results, even if the launch selector changes.
+  const [runGoal, setRunGoal] = useState<AutoTuneGoal>(goal);
   // Phase-1 screens: kept for the classifier gate when phase 2 is
   // skipped (total screen failure) — the screened evidence is what makes
   // that failure honest and classifiable.
   const [screenResults, setScreenResults] = useState<StrategyScreenResult[] | null>(null);
   const [isAutoTuneModalOpen, setIsAutoTuneModalOpen] = useState(false);
-  // Fast mode (default on): stop phase 2 at the first perfect full
-  // score. The ref mirrors the checkbox so the running loop reads the
+  // Fast mode confirms early candidates before scanning the whole pool.
+  // The ref mirrors the checkbox so the running loop reads the
   // live value — state captured at loop start would be stale.
   const [fastMode, setFastMode] = useState(true);
   const fastModeRef = useRef(true);
@@ -184,6 +263,9 @@ export function useAutoTune({
   }, []);
   const autoTuneCancelRef = useRef(false);
   const autoTuneRunningRef = useRef(false);
+  // Navigating away unmounts the only UI that can cancel this loop. Finish
+  // the current measurement, then run the normal restore path and release it.
+  useEffect(() => () => { autoTuneCancelRef.current = true; }, []);
 
   // Block classifier hint (§5): offered after an honest auto-tune
   // failure, behind the §5.2 gate in utils/classifier.
@@ -199,16 +281,19 @@ export function useAutoTune({
       return;
     }
     setClassifierBusy(false);
-    setClassifierReq({ target: "youtube", targetName: "YouTube" });
+    setClassifierReq(runGoal === 'discord'
+      ? { target: 'discord', targetName: 'Discord' }
+      : { target: 'youtube', targetName: 'YouTube' });
     setIsClassifierOpen(true);
-  }, []);
+  }, [runGoal]);
 
   // Publish the modal state for the watchdog: it never ticks while the
   // manual modal is open, and never starts a cycle under it. The
   // cleanup matters: the host unmounts when the user leaves the tab,
   // and a leaked "open" flag would silence the watchdog indefinitely.
   useEffect(() => {
-    setAutoTuneModalOpenFlag(isAutoTuneModalOpen);
+    if (!isAutoTuneModalOpen) return;
+    setAutoTuneModalOpenFlag(true);
     return () => setAutoTuneModalOpenFlag(false);
   }, [isAutoTuneModalOpen]);
 
@@ -236,26 +321,33 @@ export function useAutoTune({
     // No elevation refusal here: with a running engine probing works
     // (elevated GUI or attached svc), and without elevation the first
     // probe fails fast with ADMIN_REQUIRED, which aborts the loop below.
-    let wasRunning = false;
-    let originalId: string | null = null;
+    let initial: EngineSnapshot;
+    let candidates: string[];
+    let networkId: string | null = null;
     try {
-      let st = await invoke<SupervisorStatusResponse>("get_supervisor_status");
+      let st = await liveStatus();
       for (
         let i = 0;
-        i < 10 && (st.supervisor.state === "starting" || st.supervisor.state === "stopping");
+        i < 10 && !autoTuneCancelRef.current && (st.state === "starting" || st.state === "stopping");
         i++
       ) {
         await new Promise((r) => setTimeout(r, 500));
-        st = await invoke<SupervisorStatusResponse>("get_supervisor_status");
+        st = await liveStatus();
       }
-      if (st.supervisor.state === "starting" || st.supervisor.state === "stopping") {
+      if (st.state === "starting" || st.state === "stopping") {
         reportError(t.diagnostics.autoTuneBusy);
         autoTuneRunningRef.current = false;
         setProbeCycleRunning(false);
         return;
       }
-      wasRunning = st.supervisor.state === "running";
-      originalId = st.supervisor.active_strategy ?? null;
+      initial = st;
+      if (st.active_custom_args || (st.state === 'running' && !runningPreset(st))) {
+        throw new Error(t.diagnostics.autoTuneCustom);
+      }
+      candidates = await installedCandidates(AUTO_TUNE_CANDIDATES);
+      const network = await readNetwork().catch(() => null);
+      networkId = network?.id ?? null;
+      candidates = preferCandidate(candidates, network, goal);
     } catch (err) {
       console.error("Auto-tune pre-check error:", err);
       reportError(formatErrorMessage(err));
@@ -265,36 +357,93 @@ export function useAutoTune({
     }
 
     setIsAutoTuning(true);
-    setProbeResults([]);
-    setScreenResults([]);
+    setRunGoal(goal);
+    setProbeResults(null);
+    setScreenResults(null);
+    setClassifierBusy(false);
     setIsAutoTuneModalOpen(true);
     const results: StrategyProbeResult[] = [];
     const screened: StrategyScreenResult[] = [];
+    const confirmed = new Set<string>();
     let probedAny = false;
-    let lastStartedId: string | null = null;
+    let owned = initial;
+    // Check before every launch, including the first finalist. A tray action
+    // can change the process while a slow screen is still returning to JS.
+    const canContinue = async () => {
+      if (autoTuneCancelRef.current) return false;
+      const current = await liveStatus();
+      if (autoTuneCancelRef.current) return false;
+      if (!(probedAny ? ownsEngine(current, owned) : sameRun(current, initial))) return false;
+      owned = current;
+      return true;
+    };
     // ADMIN_REQUIRED / SVC_UNREACHABLE aborts the whole run (both
     // phases): without elevation — or without a reachable svc — no
     // probe can measure anything, and phase 2 would only repeat the
     // same failure on the finalists.
     let aborted = false;
+    let earlyWinner = false;
+    const confirmCandidate = async (id: string, reuseRunning: boolean): Promise<boolean> => {
+      confirmed.add(id);
+      try {
+        const res = await invoke<StrategyProbeResult>("probe_strategy", {
+          strategyId: id, expected: owned, reuseRunning, networkId,
+        });
+        if (res == null || typeof res !== "object") {
+          throw new Error("Проверка не вернула результат");
+        }
+        results.push(res);
+        owned = afterProbe(owned, res);
+        if (res.error === 'ENGINE_CHANGED' || res.error === 'APP_EXITING' || res.error?.startsWith('NETWORK_')) {
+          if (res.error?.startsWith('NETWORK_')) reportError(t.network.changed);
+          aborted = true;
+        }
+        else if (res.error?.includes("SVC_UNREACHABLE")) {
+          reportError(res.error);
+          aborted = true;
+        } else if (res.error?.includes("ADMIN_REQUIRED")) {
+          reportError(t.adminGate.message);
+          aborted = true;
+        }
+        return !aborted && confirmsGoal(res, goal);
+      } catch (err) {
+        console.error("Probe error:", err);
+        results.push({
+          strategy_id: id, engine_pid: null, strategy_name: id,
+          youtube_status: "blocked", youtube_ms: null,
+          discord_status: "blocked", discord_ms: null,
+          voice_status: "blocked", voice_ms: null,
+          score: 0, average_ping_ms: null, engine_running: false,
+          error: formatErrorMessage(err),
+        });
+        return false;
+      }
+    };
     try {
-      // Phase 1: screen every candidate, YouTube only. Cheap per
-      // candidate (one probe instead of three) — the full set runs only
-      // on the finalists in phase 2.
-      for (let i = 0; i < AUTO_TUNE_CANDIDATES.length; i++) {
-        if (autoTuneCancelRef.current) break;
-        const id = AUTO_TUNE_CANDIDATES[i];
-        setAutoTuneProgress({ phase: "screen", index: i + 1, total: AUTO_TUNE_CANDIDATES.length, id });
+      // Screen both services. Quick mode may confirm an early candidate
+      // immediately; otherwise, rank the complete pool for phase 2.
+      for (let i = 0; i < candidates.length; i++) {
+        if (!await canContinue()) {
+          aborted = true;
+          break;
+        }
+        const id = candidates[i];
+        setAutoTuneProgress({ phase: "screen", index: i + 1, total: candidates.length, id });
         probedAny = true;
-        lastStartedId = id;
         try {
-          const res = await invoke<StrategyScreenResult>("probe_strategy_screen", { strategyId: id });
+          const res = await invoke<StrategyScreenResult>("probe_strategy_screen", { strategyId: id, expected: owned, networkId });
           if (res == null || typeof res !== "object") {
             // Same null-transport guard as the full probe below: a null
             // entry would crash the ranking comparator.
             throw new Error("Проверка не вернула результат");
           }
           screened.push(res);
+          owned = afterProbe(owned, res);
+          if (res.error === 'ENGINE_CHANGED' || res.error === 'APP_EXITING' || res.error?.startsWith('NETWORK_')) {
+            if (res.error?.startsWith('NETWORK_')) reportError(t.network.changed);
+            aborted = true;
+            break;
+          }
           if (res.error && res.error.includes("SVC_UNREACHABLE")) {
             // Linux: the engine lives in zapret2-svc and the GUI could
             // not reach it. Report the probe's own message, not the
@@ -307,152 +456,107 @@ export function useAutoTune({
             reportError(t.adminGate.message);
             aborted = true;
             break;
+          }
+          // Confirm while the screened process is still running. Limit
+          // early work so difficult networks retain the ranked fallback.
+          if (fastModeRef.current && confirmed.size < AUTO_TUNE_EARLY_CONFIRM_LIMIT && isViableScreen(res, goal)) {
+            if (!await canContinue()) {
+              aborted = true;
+              break;
+            }
+            setAutoTuneProgress({ phase: "final", index: confirmed.size + 1, total: AUTO_TUNE_EARLY_CONFIRM_LIMIT, id });
+            const perfect = await confirmCandidate(id, true);
+            if (aborted) break;
+            if (perfect && fastModeRef.current) {
+              earlyWinner = true;
+              break;
+            }
           }
         } catch (err) {
           console.error("Screen error:", err);
           screened.push({
             strategy_id: id,
+            engine_pid: null,
             strategy_name: id,
             youtube_status: "blocked",
             youtube_ms: null,
+            discord_status: 'blocked',
+            discord_ms: null,
             engine_running: false,
             error: formatErrorMessage(err),
           });
         }
       }
-      setScreenResults([...screened]);
-
       // Phase 2: full probes on the top-8 screened finalists, in ranked
       // order. Skipped on cancel, on abort, and when no candidate
       // survived the screen — in the last case the classifier hint below
       // reads the screened evidence instead of full results.
-      const finalists = aborted || autoTuneCancelRef.current ? [] : selectFinalists(screened);
+      const finalists = aborted || autoTuneCancelRef.current || earlyWinner ? []
+        : selectFinalists(screened, AUTO_TUNE_FINALIST_LIMIT, goal).filter(result => !confirmed.has(result.strategy_id));
       for (let i = 0; i < finalists.length; i++) {
-        if (autoTuneCancelRef.current) break;
+        if (!await canContinue()) {
+          aborted = true;
+          break;
+        }
         const id = finalists[i].strategy_id;
         setAutoTuneProgress({ phase: "final", index: i + 1, total: finalists.length, id });
         probedAny = true;
-        lastStartedId = id;
-        try {
-          const res = await invoke<StrategyProbeResult>("probe_strategy", { strategyId: id });
-          if (res == null || typeof res !== "object") {
-            // A transport that resolves without a value must not poison
-            // the results array: a null entry crashes the sorted results
-            // comparator (null.score) and the ErrorBoundary kills the
-            // dashboard. Treat it exactly like a failed probe.
-            throw new Error("Проверка не вернула результат");
-          }
-          results.push(res);
-          setProbeResults([...results]);
-          if (res.error && res.error.includes("SVC_UNREACHABLE")) {
-            // Linux: the engine lives in zapret2-svc and the GUI could
-            // not reach it. Report the probe's own message, not the
-            // admin gate text — there is no admin flow on Linux.
-            reportError(res.error);
-            break;
-          }
-          if (res.error && res.error.includes("ADMIN_REQUIRED")) {
-            reportError(t.adminGate.message);
-            break;
-          }
-          // Fast mode: the first perfect full score ends the run — the
-          // remaining finalists cannot beat all-Operational.
-          if (fastModeRef.current && isPerfectProbeResult(res)) break;
-        } catch (err) {
-          console.error("Probe error:", err);
-          results.push({
-            strategy_id: id,
-            strategy_name: id,
-            youtube_status: "blocked",
-            youtube_ms: null,
-            discord_status: "blocked",
-            discord_ms: null,
-            voice_status: "blocked",
-            voice_ms: null,
-            score: 0,
-            average_ping_ms: null,
-            engine_running: false,
-            error: formatErrorMessage(err),
-          });
-          setProbeResults([...results]);
-        }
+        const perfect = await confirmCandidate(id, false);
+        if (aborted || (fastModeRef.current && perfect)) break;
       }
+    } catch (err) {
+      aborted = true;
+      reportError(formatErrorMessage(err));
     } finally {
       // Restore only what the loop itself left behind. The user may have
       // intervened while a probe was in flight (started or stopped the
       // engine by hand): re-read the state and never override their choice.
       if (probedAny) {
         try {
-          const current = await invoke<SupervisorStatusResponse>("get_supervisor_status");
-          const curState = current.supervisor.state;
-          const curStrategy = current.supervisor.active_strategy ?? null;
-          if (wasRunning && originalId) {
-            if (
-              curState === "running" &&
-              curStrategy === lastStartedId &&
-              lastStartedId !== originalId
-            ) {
-              onSelectAndStartStrategy?.(originalId);
-            }
-            // Already on the original, or the user stopped/switched: leave it.
-          } else if (!wasRunning) {
-            if (curState === "running" && curStrategy === lastStartedId) {
-              try {
-                await invoke("stop_supervisor");
-              } catch (err) {
-                console.error("Auto-tune restore stop error:", err);
-              }
-              try {
-                await invoke("set_last_strategy", { strategyId: originalId });
-              } catch (err) {
-                console.error("Auto-tune restore settings error:", err);
-              }
-            } else if (curState === "stopped" || curState === "stopping") {
-              // Engine already down (by the user or by itself): only the
-              // persisted last strategy still points at a probed one.
-              try {
-                await invoke("set_last_strategy", { strategyId: originalId });
-              } catch (err) {
-                console.error("Auto-tune restore settings error:", err);
-              }
-            }
-            // Running on another strategy or starting: the user took over.
+          if (runningPreset(initial)) {
+            const restored = await restoreAfterCycle(initial, owned);
+            if (restored.state === 'failed') reportError(t.diagnostics.autoTuneRestoreFailed);
+            if (restored.state !== 'restored') aborted = true;
+          } else {
+            const current = await liveStatus();
+            if (runningPreset(current) && sameRun(current, owned)) {
+              await invoke('stop_supervisor', { expected: current });
+            } else if (!ownsEngine(current, owned)) aborted = true;
           }
-          // Running with no recorded strategy: leave the engine as-is
-          // rather than guessing a strategy to restore.
         } catch (err) {
-          console.error("Auto-tune restore error:", err);
-          reportError(formatErrorMessage(err));
+          aborted = true;
+          if (formatErrorMessage(err) !== 'ENGINE_CHANGED') reportError(formatErrorMessage(err));
         }
+      }
+      // Interrupted runs are not evidence of blocking or a valid winner.
+      if (aborted || autoTuneCancelRef.current) setIsAutoTuneModalOpen(false);
+      else {
+        // The results panel is hidden during the run. Publish once after
+        // restoration, retaining first-round errors if nobody qualified.
+        setScreenResults(screened);
+        setProbeResults(results);
       }
       setIsAutoTuning(false);
       setAutoTuneProgress(null);
       autoTuneRunningRef.current = false;
       setProbeCycleRunning(false);
+      void readNetwork().catch(() => {});
     }
-  }, [onSelectAndStartStrategy, t, reportError]);
+  }, [t, reportError, goal]);
 
   const handleCancelAutoTune = useCallback(() => {
     autoTuneCancelRef.current = true;
     setIsAutoTuneModalOpen(false);
   }, []);
 
-  const sortedProbeResults = probeResults
-    ? [...probeResults]
-        .filter((r): r is StrategyProbeResult => r != null && typeof r === "object")
-        .sort(
-          (a, b) =>
-            b.score - a.score ||
-            (a.average_ping_ms ?? Number.MAX_SAFE_INTEGER) -
-              (b.average_ping_ms ?? Number.MAX_SAFE_INTEGER)
-        )
-    : [];
-  const autoTuneWinner =
-    sortedProbeResults.length > 0 &&
-    sortedProbeResults[0].score > 0 &&
-    sortedProbeResults[0].engine_running
-      ? sortedProbeResults[0]
-      : null;
+  const sortedProbeResults = React.useMemo(() => [...(probeResults ?? [])].sort((a, b) => compareGoalResults(a, b, runGoal)), [probeResults, runGoal]);
+  const autoTuneWinner = sortedProbeResults.find(r => measured(r) && probeGoalScore(r, runGoal) > 0) ?? null;
+  const evidence = sortedProbeResults.length ? sortedProbeResults : screenResults;
+  const offerClassifier = shouldOfferClassifier(evidence, autoTuneWinner);
+  const rerun = () => {
+    setIsAutoTuneModalOpen(false);
+    void handleAutoTune();
+  };
 
   const autoTuneModal = (
     <>
@@ -461,7 +565,8 @@ export function useAutoTune({
       {isAutoTuneModalOpen && (isAutoTuning || probeResults) &&
         createPortal(
           <div className="fixed inset-0 z-50 flex bg-overlay backdrop-blur-md p-4 overflow-y-auto no-scrollbar modal-backdrop-enter">
-            <div className="m-auto w-full max-w-lg rounded-card border border-line bg-card p-5 shadow-2xl modal-panel-enter">
+            <div role="dialog" aria-modal="true" aria-label={t.diagnostics.autoTuneModalTitle}
+              className="m-auto min-w-0 w-full max-w-lg rounded-card border border-line bg-card p-5 shadow-2xl modal-panel-enter [overflow-wrap:anywhere]">
             <div className="flex items-center justify-between pb-3 border-b border-raise">
               <div className="flex items-center gap-2">
                 <Sparkles className="h-5 w-5 text-accent" />
@@ -469,6 +574,7 @@ export function useAutoTune({
               </div>
               <button
                 type="button"
+                aria-label={isAutoTuning ? t.diagnostics.autoTuneCancel : t.speedtest.closeBtn}
                 onClick={isAutoTuning ? handleCancelAutoTune : () => setIsAutoTuneModalOpen(false)}
                 className="rounded-control p-1 text-ink4 hover:text-ink hover:bg-raise transition-colors cursor-pointer"
               >
@@ -476,16 +582,18 @@ export function useAutoTune({
               </button>
             </div>
 
-            {isAutoTuning && autoTuneProgress ? (
+            <p className="mt-3 text-xs text-ink2">{t.diagnostics.autoTuneGoalLabel}: {runGoal === 'youtube'
+              ? t.diagnostics.autoTuneGoalYoutube : runGoal === 'discord' ? t.diagnostics.autoTuneGoalDiscord : t.diagnostics.autoTuneGoalAll}</p>
+
+            {isAutoTuning ? (
               <div className="mt-4 space-y-3">
-                <div className="flex items-center gap-2 text-xs text-ink2">
-                  <Loader2 className="h-4 w-4 animate-spin text-accent" />
+                <div role="status" className="flex items-center gap-2 text-xs text-ink2">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-accent" />
                   <span>
-                    {autoTuneProgress.phase === "screen"
-                      ? t.diagnostics.autoTuneScreening
-                      : t.diagnostics.autoTuneFinal}{" "}
-                    {autoTuneProgress.index}/{autoTuneProgress.total}:{" "}
-                    {autoTuneProgress.id}
+                    {autoTuneProgress ? <>
+                      {autoTuneProgress.phase === 'screen' ? t.diagnostics.autoTuneScreening : t.diagnostics.autoTuneFinal}{' '}
+                      {autoTuneProgress.index}/{autoTuneProgress.total}: {autoTuneProgress.id}
+                    </> : t.diagnostics.checking}
                   </span>
                 </div>
                 <label className="flex items-center gap-3 cursor-pointer">
@@ -508,6 +616,10 @@ export function useAutoTune({
             ) : (
               <>
                 <div className="mt-3 text-xs text-ink3">{t.diagnostics.autoTuneDesc}</div>
+                <p className="mt-2 text-[11px] leading-relaxed text-ink4">{t.diagnostics.autoTuneScope}</p>
+                {autoTuneWinner && !confirmsGoal(autoTuneWinner, runGoal) && (
+                  <p role="status" className="mt-2 text-xs text-ink2">{t.diagnostics.autoTunePartial}</p>
+                )}
                 <label className="mt-3 flex items-center gap-3 cursor-pointer">
                   <input
                     type="checkbox"
@@ -525,7 +637,7 @@ export function useAutoTune({
                       onSelectAndStartStrategy(autoTuneWinner.strategy_id);
                       setIsAutoTuneModalOpen(false);
                     }}
-                    className="mt-3 flex items-center gap-1 rounded-control bg-emerald-600/30 border border-emerald-500/50 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/50 cursor-pointer transition-colors"
+                    className="mt-3 flex max-w-full items-center gap-1 rounded-control bg-emerald-600/30 border border-emerald-500/50 px-3 py-1.5 text-xs font-semibold text-emerald-300 hover:bg-emerald-600/50 cursor-pointer transition-colors"
                   >
                     <Zap className="h-3 w-3" />
                     <span>
@@ -539,10 +651,7 @@ export function useAutoTune({
                     measured, and still nothing scored. When phase 2 was
                     skipped (total screen failure) the gate reads the
                     screened evidence instead of full results. */}
-                {shouldOfferClassifier(
-                  probeResults && probeResults.length > 0 ? probeResults : screenResults,
-                  autoTuneWinner
-                ) && (
+                {offerClassifier && (
                   <div className="mt-3 rounded-panel border border-raise bg-cardin/40 p-3">
                     <p className="text-xs text-ink2">{t.classifier.hintText}</p>
                     {classifierBusy && (
@@ -560,9 +669,20 @@ export function useAutoTune({
                 )}
 
                 <div className="mt-3 space-y-2 max-h-72 overflow-y-auto pr-1">
-                  {sortedProbeResults.length === 0 && (
-                    <p className="text-xs text-ink4">{t.diagnostics.autoTuneNoWinner}</p>
+                  {!autoTuneWinner && !offerClassifier && (
+                    <p className="text-xs text-ink3">{evidence?.length ? t.diagnostics.autoTuneUnmeasured : t.diagnostics.autoTuneEmpty}</p>
                   )}
+                  {!sortedProbeResults.length && screenResults?.map(res => (
+                    <div key={res.strategy_id} className="rounded-panel border border-raise bg-cardin/40 p-3 text-xs">
+                      <div className="font-semibold text-ink">{res.strategy_name}</div>
+                      {measured(res) ? (
+                        <div className="mt-1.5 flex flex-wrap items-center gap-x-3 gap-y-1 text-ink4">
+                          <span className="flex items-center gap-1">YouTube <ProbeStatusBadge status={res.youtube_status} /></span>
+                          <span className="flex items-center gap-1">Discord <ProbeStatusBadge status={res.discord_status} /></span>
+                        </div>
+                      ) : <p className="mt-1.5 text-[11px] text-rose-400">{res.error || t.diagnostics.autoTuneEngineFailed}</p>}
+                    </div>
+                  ))}
                   {sortedProbeResults.map((res) => {
                     const isWinner = autoTuneWinner?.strategy_id === res.strategy_id;
                     return (
@@ -571,7 +691,7 @@ export function useAutoTune({
                         className={`rounded-panel border p-3 text-xs transition-all ${
                           isWinner
                             ? "border-emerald-500/60 bg-emerald-950/30"
-                            : res.score > 0
+                            : probeGoalScore(res, runGoal) > 0
                               ? "border-raise bg-cardin/40"
                               : "border-raise bg-cardin/40 opacity-70"
                         }`}
@@ -585,13 +705,13 @@ export function useAutoTune({
                               </span>
                             )}
                           </span>
-                          {res.average_ping_ms !== null && (
-                            <span className="font-mono text-[11px] text-accent">
+                          {measured(res) && res.average_ping_ms != null && (
+                            <span className="ml-2 shrink-0 font-mono text-[11px] text-accent">
                               ~{res.average_ping_ms} ms
                             </span>
                           )}
                         </div>
-                        <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
+                        {measured(res) ? <div className="flex flex-wrap items-center gap-x-3 gap-y-1.5">
                           <span className="flex items-center gap-1 text-ink4">
                             YouTube <ProbeStatusBadge status={res.youtube_status} />
                           </span>
@@ -601,18 +721,12 @@ export function useAutoTune({
                           <span className="flex items-center gap-1 text-ink4">
                             {t.dashboard.svcVoice} <ProbeStatusBadge status={res.voice_status} />
                           </span>
-                        </div>
-                        {res.error && (
+                        </div> : (
                           <p className="mt-1.5 text-[11px] text-rose-400">
-                            {t.diagnostics.autoTuneEngineFailed}: {res.error}
+                            {res.error || t.diagnostics.autoTuneEngineFailed}
                           </p>
                         )}
-                        {!res.error && !res.engine_running && (
-                          <p className="mt-1.5 text-[11px] text-rose-400">
-                            {t.diagnostics.autoTuneEngineFailed}
-                          </p>
-                        )}
-                        {res.score > 0 && res.engine_running && onSelectAndStartStrategy && (
+                        {probeGoalScore(res, runGoal) > 0 && measured(res) && onSelectAndStartStrategy && (
                           <button
                             type="button"
                             onClick={() => {
@@ -630,7 +744,10 @@ export function useAutoTune({
                   })}
                 </div>
 
-                <div className="mt-4 flex justify-end">
+                <div className="mt-4 flex flex-wrap justify-end gap-2">
+                  <button type="button" onClick={rerun} className="t-btn t-btn-ghost">
+                    <RotateCw size={14} />{t.classifier.sniRerunBtn}
+                  </button>
                   <button
                     type="button"
                     onClick={() => setIsAutoTuneModalOpen(false)}
@@ -652,10 +769,7 @@ export function useAutoTune({
         request={classifierReq}
         onClose={() => setIsClassifierOpen(false)}
         onOpenStrategies={() => onNavigateTab?.("presets")}
-        onRerunAutoTune={() => {
-          setIsAutoTuneModalOpen(false);
-          handleAutoTune();
-        }}
+        onRerunAutoTune={rerun}
       />
     </>
   );

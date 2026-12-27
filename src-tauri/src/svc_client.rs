@@ -9,7 +9,6 @@
 use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use tauri::AppHandle;
@@ -94,12 +93,8 @@ pub async fn svc_is_alive() -> bool {
 /// Connected client to a running svc instance. Commands are serialized
 /// through a mutex: one in-flight request at a time.
 pub struct SvcClient {
-    io: Mutex<BufReader<SvcStream>>,
-    /// Set when a roundtrip times out: the connection may still deliver the
-    /// late response, which would be misread as the answer to the NEXT
-    /// request. A desynchronized client refuses further roundtrips instead
-    /// of corrupting the protocol; recovery is a fresh attach.
-    desynced: AtomicBool,
+    // An interrupted exchange leaves the slot empty until a fresh attach.
+    io: Mutex<Option<BufReader<SvcStream>>>,
     /// Last successfully fetched status + when. Returned on transient pipe
     /// failures so the UI doesn't fabricate an "Error" state (which prompts
     /// users to hammer the start button). Expires after 30s so a dead svc
@@ -125,8 +120,7 @@ impl SvcClient {
     pub async fn connect() -> io::Result<Self> {
         let client = open_svc_stream().await?;
         Ok(Self {
-            io: Mutex::new(BufReader::new(client)),
-            desynced: AtomicBool::new(false),
+            io: Mutex::new(Some(BufReader::new(client))),
             last_good: Mutex::new(None),
         })
     }
@@ -160,50 +154,67 @@ impl SvcClient {
         }
     }
 
-    /// One request/response exchange with the svc.
-    ///
-    /// The exchange itself is bounded by a 30s timeout (see roundtrip_io):
-    /// without it a single wedged svc operation would hold the io mutex
-    /// forever and block every command and status poll queued behind it.
-    /// Waiting for the mutex is NOT part of the timeout, so a caller queued
-    /// behind a slow-but-healthy operation is never failed (or worse, marks
-    /// the connection desynchronized) for an exchange it never made.
+    /// One request/response exchange with the svc. The timeout excludes queue time.
     async fn roundtrip(&self, msg: &ClientMessage) -> io::Result<ServerMessage> {
-        if self.desynced.load(Ordering::SeqCst) {
-            return Err(io::Error::new(
-                io::ErrorKind::BrokenPipe,
-                "svc connection desynchronized after a timeout; re-attach required",
-            ));
-        }
-        self.roundtrip_io(msg).await
+        Self::roundtrip_io(&self.io, msg).await
     }
 
-    async fn roundtrip_io(&self, msg: &ClientMessage) -> io::Result<ServerMessage> {
-        let mut io = self.io.lock().await;
-        // The timer starts only now that the lock is held and the exchange
-        // is really ours: on expiry we HAVE written a request whose reply
-        // may still arrive late and be misread as the next response, so the
-        // connection is genuinely desynchronized and gets poisoned.
-        match tokio::time::timeout(
-            std::time::Duration::from_secs(30),
-            self.exchange(&mut io, msg),
-        )
-        .await
-        {
-            Ok(res) => res,
-            Err(_) => {
-                self.desynced.store(true, Ordering::SeqCst);
-                Err(io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "svc did not answer within 30s",
-                ))
+    /// A status read may repair a broken command channel.
+    /// Never spawn or restart a service, or replay an interrupted command.
+    pub async fn reconnect_for_read(&self, app: &AppHandle) {
+        // The subscription can break independently of the command pipe.
+        // Retry on the next ordinary read, with no background retry timer.
+        if self.reconnect(Self::connect()).await || self.io.try_lock().is_ok_and(|slot| slot.is_some()) {
+            Self::ensure_event_forwarder(app);
+        }
+    }
+
+    async fn reconnect(&self, open: impl std::future::Future<Output = io::Result<Self>>) -> bool {
+        let Ok(mut slot) = self.io.try_lock() else { return false };
+        if slot.is_some() { return false; }
+        let Ok(fresh) = Self::verified_connection(open).await else { return false };
+        *self.last_good.lock().await = None;
+        *slot = fresh.io.into_inner();
+        true
+    }
+
+    async fn verified_connection(
+        open: impl std::future::Future<Output = io::Result<Self>>,
+    ) -> Result<Self, String> {
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let client = open.await?;
+            let reply = client.hello().await?;
+            if svc_is_stale(&reply.app_version, APP_VERSION) {
+                return Err(io::Error::new(io::ErrorKind::InvalidData, "stale svc version"));
             }
-        }
+            Ok(client)
+        })
+        .await
+        .map_err(|_| "SVC_UNREACHABLE: timeout".to_string())?
+        .map_err(|e| format!("SVC_UNREACHABLE: {e}"))
     }
 
-    async fn exchange(
-        &self,
-        io: &mut BufReader<SvcStream>,
+    async fn roundtrip_io<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        connection: &Mutex<Option<BufReader<S>>>,
+        msg: &ClientMessage,
+    ) -> io::Result<ServerMessage> {
+        // No request IDs on this stream. Take it only after acquiring the
+        // lock, and return it only after reading a complete reply. This also
+        // covers a caller dropping its future (e.g. Quit's shorter deadline)
+        // while another request is already queued on the same mutex.
+        let mut slot = connection.lock().await;
+        let mut io = slot.take().ok_or_else(|| io::Error::new(
+            io::ErrorKind::BrokenPipe, "svc connection interrupted; re-attach required",
+        ))?;
+        let reply = tokio::time::timeout(Duration::from_secs(30), Self::exchange(&mut io, msg))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "svc did not answer within 30s"))??;
+        *slot = Some(io);
+        Ok(reply)
+    }
+
+    async fn exchange<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        io: &mut BufReader<S>,
         msg: &ClientMessage,
     ) -> io::Result<ServerMessage> {
         let mut line = serde_json::to_string(msg)
@@ -212,8 +223,8 @@ impl SvcClient {
         io.get_mut().write_all(line.as_bytes()).await?;
         io.get_mut().flush().await?;
         let mut resp = String::new();
-        let n = io.read_line(&mut resp).await?;
-        if n == 0 {
+        io.read_line(&mut resp).await?;
+        if !resp.ends_with('\n') {
             return Err(io::Error::new(
                 io::ErrorKind::UnexpectedEof,
                 "svc closed the connection",
@@ -265,10 +276,20 @@ impl SvcClient {
         strategy_id: Option<String>,
         custom_args: Option<Vec<String>>,
     ) -> Result<(), String> {
+        self.send_start(strategy_id, custom_args, false).await
+    }
+
+    async fn send_start(
+        &self,
+        strategy_id: Option<String>,
+        custom_args: Option<Vec<String>>,
+        temporary: bool,
+    ) -> Result<(), String> {
         let msg = self
             .roundtrip(&ClientMessage::Start {
                 strategy_id,
                 custom_args,
+                temporary,
             })
             .await
             .map_err(|e| e.to_string())?;
@@ -294,12 +315,15 @@ impl SvcClient {
         }
     }
 
-    pub async fn clear_logs(&self) -> Result<(), String> {
+    pub async fn clear_logs(&self) -> Result<Option<u64>, String> {
         let msg = self
             .roundtrip(&ClientMessage::ClearLogs)
             .await
             .map_err(|e| e.to_string())?;
-        Self::into_response(msg).map(|_| ())
+        match Self::into_response(msg)? {
+            ServerMessage::Response { cleared_through, .. } => Ok(cleared_through),
+            _ => Err("unexpected clear response".into()),
+        }
     }
 
     pub async fn tgproxy_start(&self) -> Result<(), String> {
@@ -361,9 +385,13 @@ impl SvcClient {
         Self::into_response(msg).map(|_| ())
     }
 
-    /// End-to-end test through the bridge. Returns the DC round-trip time.
-    pub async fn tgproxy_test_connection(&self) -> Result<std::time::Duration, String> {
-        let msg = self
+    /// A listener test can take 15 s. Give it a short-lived connection of
+    /// its own so a heartbeat, Stop or Quit can still use the command pipe.
+    async fn tgproxy_test_connection(
+        open: impl std::future::Future<Output = io::Result<Self>>,
+    ) -> Result<Duration, String> {
+        let client = Self::verified_connection(open).await?;
+        let msg = client
             .roundtrip(&ClientMessage::TgproxyTestConnection)
             .await
             .map_err(|e| e.to_string())?;
@@ -393,74 +421,91 @@ impl SvcClient {
         Self::into_response(msg).map(|_| ())
     }
 
-    /// Subscribes on a dedicated connection and re-emits every [`SvcEvent`]
-    /// as a Tauri frontend event using the exact channel names the UI
-    /// already listens to — the frontend needs no changes.
-    ///
-    /// Process-wide single-flight: concurrent attach paths share one forwarder.
-    pub async fn forward_events(app: AppHandle) {
-        if FORWARDER_RUNNING.swap(true, Ordering::SeqCst) {
-            return;
-        }
-        Self::forward_events_inner(app).await;
-        FORWARDER_RUNNING.store(false, Ordering::SeqCst);
+    /// Concurrent attach paths share a single task. Dropping or cancelling
+    /// that task also releases the guard for the next foreground read.
+    pub fn ensure_event_forwarder(app: &AppHandle) {
+        static FORWARDER: Mutex<()> = Mutex::const_new(());
+        let Ok(guard) = FORWARDER.try_lock() else { return };
+        let app = app.clone();
+        let visibility = crate::engine::events::LOG_STREAM.subscribe();
+        tauri::async_runtime::spawn(async move {
+            let _guard = guard;
+            let Ok(stream) = open_svc_stream().await else { return };
+            let _ = Self::stream_events(stream, visibility, |ev| match ev {
+                SvcEvent::LogBatch { batch } => { let _ = app.emit("log-batch", batch); }
+                SvcEvent::LogSnapshotRequired => { let _ = app.emit("logs-source-changed", ()); }
+                SvcEvent::LogsCleared { through } => { let _ = app.emit("logs-cleared", through); }
+                SvcEvent::StateChanged { state } => { let _ = app.emit("state-changed", state); }
+                SvcEvent::ProbeUpdate { report } => { let _ = app.emit("probe-update", report); }
+                SvcEvent::TgproxyState { state } => { let _ = app.emit("tgproxy-state", state); }
+            }).await;
+        });
     }
 
-    /// One transport-agnostic implementation: the subscription rides the
-    /// same `open_svc_stream` as the command connection, so Windows and
-    /// Linux forward events identically.
-    async fn forward_events_inner(app: AppHandle) {
-        let client = match open_svc_stream().await {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        let mut io = BufReader::new(client);
-        let mut sub = serde_json::to_string(&ClientMessage::Subscribe).unwrap_or_default();
-        sub.push('\n');
-        // Best-effort subscribe; if it fails the loop below just ends.
-        let _ = io.get_mut().write_all(sub.as_bytes()).await;
-        let _ = io.get_mut().flush().await;
-
+    async fn stream_events<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
+        stream: S, mut visibility: tokio::sync::watch::Receiver<bool>, mut emit: impl FnMut(SvcEvent),
+    ) -> io::Result<()> {
+        let mut io = BufReader::new(stream);
+        let mut line = Vec::new();
+        let mut subscribed = false;
+        visibility.mark_changed();
         loop {
-            let mut line = String::new();
-            match io.read_line(&mut line).await {
-                Ok(0) | Err(_) => break,
-                Ok(_) => {}
-            }
-            let msg: ServerMessage = match serde_json::from_str(&line) {
-                Ok(m) => m,
-                Err(_) => continue,
-            };
-            let ev = match msg {
-                ServerMessage::Event(e) => e,
-                _ => continue,
-            };
-            match ev {
-                SvcEvent::LogBatch { batch } => {
-                    let _ = app.emit("log-batch", batch);
+            tokio::select! {
+                biased;
+                change = visibility.changed() => {
+                    if change.is_err() { return Ok(()); }
+                    let active = *visibility.borrow_and_update();
+                    // Control events may arrive before the acknowledgement.
+                    // Changes during this exchange are coalesced by watch.
+                    tokio::time::timeout(Duration::from_secs(2), async {
+                        let mut cmd = serde_json::to_vec(&ClientMessage::Subscribe { state_only: !active })?;
+                        cmd.push(b'\n');
+                        io.get_mut().write_all(&cmd).await?;
+                        io.get_mut().flush().await?;
+                        loop {
+                            let msg = Self::read_event_message(&mut io, &mut line).await?;
+                            match msg {
+                                ServerMessage::Response { ok: true, .. } => return Ok::<_, io::Error>(()),
+                                ServerMessage::Event(event) if event.is_log_event() => (),
+                                ServerMessage::Event(event) => emit(event),
+                                _ => return Err(io::Error::other("service rejected subscription")),
+                            }
+                        }
+                    }).await??;
+                    subscribed = active;
+                    // Start the ring snapshot only after the service has a
+                    // live receiver. The same signal repairs a missed batch.
+                    if active && !visibility.has_changed().unwrap_or(true) {
+                        emit(SvcEvent::LogSnapshotRequired);
+                    }
                 }
-                SvcEvent::StateChanged { state } => {
-                    let _ = app.emit("state-changed", state);
-                }
-                SvcEvent::ProbeUpdate { report } => {
-                    let _ = app.emit("probe-update", report);
-                }
-                SvcEvent::LogsCleared => {
-                    let _ = app.emit("logs-cleared", ());
-                }
-                SvcEvent::TgproxyState { state } => {
-                    let _ = app.emit("tgproxy-state", state);
+                message = Self::read_event_message(&mut io, &mut line) => {
+                    if let ServerMessage::Event(event) = message? {
+                        // Old v2 services ignore state_only and keep sending logs.
+                        if !subscribed && event.is_log_event() {
+                            continue;
+                        }
+                        emit(event);
+                    }
                 }
             }
         }
     }
 
+    async fn read_event_message(
+        io: &mut (impl tokio::io::AsyncBufRead + Unpin), line: &mut Vec<u8>,
+    ) -> io::Result<ServerMessage> {
+        loop {
+            // read_until retains a partial frame if visibility wins select!.
+            if io.read_until(b'\n', line).await? == 0 || !line.ends_with(b"\n") {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            let parsed = serde_json::from_slice(line);
+            line.clear();
+            if let Ok(msg) = parsed { return Ok(msg); }
+        }
+    }
 }
-
-/// Process-wide guard: only one event-forwarder task may run at a time.
-/// Prevents duplicate Tauri emissions when several attach paths race
-/// (setup probe vs. Start button vs. tray).
-static FORWARDER_RUNNING: AtomicBool = AtomicBool::new(false);
 
 /// Where the supervisor engine actually runs.
 #[derive(Clone)]
@@ -472,15 +517,27 @@ pub enum SupervisorBackend {
 }
 
 impl SupervisorBackend {
-    pub async fn get_status(&self) -> SupervisorStatus {
+    pub async fn start_probe(&self, id: String) -> Result<(), String> {
         match self {
-            Self::Local(s) => s.get_status(),
+            Self::Local(s) => s.clone().start_probe(id).await.map_err(|e| e.to_string()),
+            Self::Remote(c) => c.send_start(Some(id), None, true).await,
+        }
+    }
+
+    pub async fn get_status(&self) -> SupervisorStatus {
+        self.status_with_freshness().await.0
+    }
+
+    /// Only a successful read can associate new measurements with a running preset.
+    pub async fn status_with_freshness(&self) -> (SupervisorStatus, bool) {
+        match self {
+            Self::Local(s) => (s.get_status(), true),
             Self::Remote(c) => match c.get_status().await {
-                Ok(s) => s,
+                Ok(s) => (s, true),
                 // Transient pipe failure: report last known state instead of
                 // fabricating "Error" (which prompts users to hammer start).
                 Err(_) => {
-                    c.last_known_status().await.unwrap_or(SupervisorStatus {
+                    let status = c.last_known_status().await.unwrap_or(SupervisorStatus {
                         state: crate::engine::SupervisorState::Error,
                         pid: None,
                         active_strategy: None,
@@ -495,7 +552,8 @@ impl SupervisorBackend {
                         app_split_enforced: false,
                         app_split_not_enforced_reason: None,
                         split_tunnel_applied_mode: None,
-                    })
+                    });
+                    (status, false)
                 }
             },
         }
@@ -519,19 +577,17 @@ impl SupervisorBackend {
         }
     }
 
-    pub async fn get_all_logs(&self) -> Vec<LogEntry> {
+    pub async fn recent_logs(&self, limit: usize) -> Result<Vec<LogEntry>, String> {
         match self {
-            Self::Local(s) => s.get_all_logs(),
-            Self::Remote(c) => c.get_logs(1000).await.unwrap_or_default(),
+            Self::Local(s) => Ok(s.recent_logs(limit)),
+            Self::Remote(c) => c.get_logs(limit).await,
         }
     }
 
-    pub async fn clear_logs(&self) {
+    pub async fn clear_logs(&self) -> Result<Option<u64>, String> {
         match self {
-            Self::Local(s) => s.clear_logs(),
-            Self::Remote(c) => {
-                let _ = c.clear_logs().await;
-            }
+            Self::Local(s) => s.clear_logs().await.map(Some),
+            Self::Remote(c) => c.clear_logs().await,
         }
     }
 
@@ -556,8 +612,8 @@ impl SupervisorBackend {
     pub fn get_log_file_path(&self) -> String {
         match self {
             Self::Local(s) => s.get_log_file_path(),
-            Self::Remote(_) => crate::engine::FileLogger::new()
-                .get_log_file_path()
+            Self::Remote(_) => crate::engine::FileLogger::log_dir_path()
+                .join("zapret2.log")
                 .to_string_lossy()
                 .to_string(),
         }
@@ -607,31 +663,12 @@ impl TgproxyBackend {
         }
     }
 
-    pub async fn get_status(&self) -> TgProxyStatus {
+    pub async fn get_status(&self) -> Result<TgProxyStatus, String> {
         match self {
-            Self::Local(m) => m.get_status(),
-            // Status is polled from the UI on a timer; never fail the poll
-            // on a dead pipe — report Error and let the re-attach path heal.
-            Self::Remote(c) => c.tgproxy_get_status().await.unwrap_or(TgProxyStatus {
-                state: crate::engine::SupervisorState::Error,
-                host: String::new(),
-                port: 0,
-                secret: String::new(),
-                link_secret: String::new(),
-                tg_link: String::new(),
-                uptime_secs: 0,
-                last_error: Some("svc unreachable".to_string()),
-                mode: "auto".to_string(),
-                lan_enabled: false,
-                lan_ip: None,
-                stale_secret_detected: false,
-                secret_rotated: false,
-                telegram_unreachable: false,
-                unreachable_trip_count: 0,
-                bad_handshake_count: 0,
-                rotation_count: 0,
-                stale_trip_count: 0,
-            }),
+            Self::Local(m) => Ok(m.get_status()),
+            // A transport failure says nothing about the running bridge or
+            // its configuration. Keep the last good snapshot in the UI.
+            Self::Remote(c) => c.tgproxy_get_status().await.map_err(|e| format!("SVC_UNREACHABLE: {e}")),
         }
     }
 
@@ -673,7 +710,18 @@ impl TgproxyBackend {
     pub async fn test_connection(&self) -> Result<std::time::Duration, String> {
         match self {
             Self::Local(m) => m.test_connection().await.map_err(|e| e.to_string()),
-            Self::Remote(c) => c.tgproxy_test_connection().await,
+            Self::Remote(_) => SvcClient::tgproxy_test_connection(SvcClient::connect()).await,
+        }
+    }
+
+    pub async fn set_routes(&self, routes: crate::engine::tgproxy::TelegramRoutes) -> Result<(), String> {
+        match self {
+            Self::Local(m) => m.set_routes(routes).map_err(|e| e.to_string()),
+            Self::Remote(c) => {
+                let msg = c.roundtrip(&ClientMessage::TgproxySetRoutes { routes }).await
+                    .map_err(|e| e.to_string())?;
+                SvcClient::into_response(msg).map(|_| ())
+            }
         }
     }
 
@@ -769,38 +817,12 @@ pub fn spawn_svc_detached(path: &PathBuf) -> io::Result<()> {
     }
 }
 
-/// Parsed `major.minor.patch` application version, for numeric comparison.
-/// No semver crate in the manifest — this is ~20 lines by hand, and the
-/// only versions it ever sees are crate versions (`1.4.0`, `1.5.0`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Keep the service protocol's three u32 fields (including legacy leading
+/// zeros) and order prereleases numerically, e.g. beta.2 before beta.10.
 #[allow(dead_code)]
-struct AppVersion {
-    major: u32,
-    minor: u32,
-    patch: u32,
-    /// True when the version carried a `-suffix` or `+suffix`. Strict
-    /// semver ignores build metadata (`+build`) for precedence; we
-    /// treat any suffix as a pre-release, so a suffixed build precedes
-    /// the bare release of the same core.
-    prerelease: bool,
-}
-
-/// Parses `major.minor.patch` with an optional `-suffix`/`+suffix`.
-/// Strict on purpose: anything else (missing component, a fourth
-/// component, a non-numeric part, empty input) is `None`, and an
-/// unparseable svc version is treated as stale — failing toward the
-/// restart is safe, because the restart replaces the odd binary with
-/// this GUI's own shipped one.
-#[allow(dead_code)]
-fn parse_app_version(s: &str) -> Option<AppVersion> {
+fn parse_app_version(s: &str) -> Option<semver::Version> {
     let s = s.trim();
-    if s.is_empty() {
-        return None;
-    }
-    let (core, prerelease) = match s.find(|c| c == '-' || c == '+') {
-        Some(i) => (&s[..i], true),
-        None => (s, false),
-    };
+    let (core, suffix) = s.split_at(s.find(['-', '+']).unwrap_or(s.len()));
     let mut it = core.split('.');
     let major: u32 = it.next()?.parse().ok()?;
     let minor: u32 = it.next()?.parse().ok()?;
@@ -808,28 +830,7 @@ fn parse_app_version(s: &str) -> Option<AppVersion> {
     if it.next().is_some() {
         return None;
     }
-    Some(AppVersion {
-        major,
-        minor,
-        patch,
-        prerelease,
-    })
-}
-
-/// Semver-order comparison: numeric core first; on equal cores a
-/// pre-release build precedes the bare release. Suffix *contents* are
-/// not compared (`rc1` vs `rc2` counts as equal) — shipped versions
-/// never carry suffixes, and dev builds are not worth arbitrating.
-#[allow(dead_code)]
-fn cmp_app_version(a: AppVersion, b: AppVersion) -> std::cmp::Ordering {
-    use std::cmp::Ordering::*;
-    (a.major, a.minor, a.patch)
-        .cmp(&(b.major, b.minor, b.patch))
-        .then_with(|| match (a.prerelease, b.prerelease) {
-            (true, false) => Less,
-            (false, true) => Greater,
-            _ => Equal,
-        })
+    semver::Version::parse(&format!("{major}.{minor}.{patch}{suffix}")).ok()
 }
 
 /// True when the svc behind `svc_version` must be replaced by this GUI's
@@ -847,7 +848,7 @@ pub fn svc_is_stale(svc_version: &str, gui_version: &str) -> bool {
         parse_app_version(svc_version),
         parse_app_version(gui_version),
     ) {
-        (Some(svc), Some(gui)) => cmp_app_version(svc, gui) == std::cmp::Ordering::Less,
+        (Some(svc), Some(gui)) => svc.cmp_precedence(&gui).is_lt(),
         (None, _) => true,
         (Some(_), None) => false,
     }
@@ -905,7 +906,9 @@ pub fn shutdown_svc_blocking() {
 /// [`ensure_svc_attached`]).
 pub async fn backend_needs_attach(backend: &SupervisorBackend) -> bool {
     match backend {
-        SupervisorBackend::Local(_) => find_svc_exe().is_some(),
+        // A failed attach may have left a live local engine. Moving the
+        // backend pointer now would orphan its process and start a second one.
+        SupervisorBackend::Local(s) => s.get_status().pid.is_none() && find_svc_exe().is_some(),
         SupervisorBackend::Remote(c) => match c.hello().await {
             Ok(reply) => svc_is_stale(&reply.app_version, APP_VERSION),
             Err(_) => true,
@@ -1131,6 +1134,206 @@ pub async fn ensure_svc_attached(timeout: Duration) -> Result<Arc<SvcClient>, St
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn log_subscription_preserves_control_frames_and_waits_for_ack() {
+        use crate::engine::SupervisorState;
+        let (client, peer) = tokio::io::duplex(1024);
+        let mut peer = BufReader::new(peer);
+        let (visibility, view) = tokio::sync::watch::channel(false);
+        let (events, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let task = tokio::spawn(SvcClient::stream_events(client, view, move |ev| events.send(ev).unwrap()));
+        let ack = b"{\"type\":\"response\",\"ok\":true}\n";
+        let clear = b"{\"type\":\"event\",\"event\":\"logs-cleared\",\"through\":9}\n";
+        let mut command = String::new();
+        tokio::time::timeout(Duration::from_secs(3), async {
+            peer.read_line(&mut command).await.unwrap();
+            assert!(matches!(serde_json::from_str(&command), Ok(ClientMessage::Subscribe { state_only: true })));
+            peer.get_mut().write_all(ack).await.unwrap();
+            // An old service may still deliver logs while paused. The next
+            // lifecycle event is split across a change in visibility.
+            peer.get_mut().write_all(clear).await.unwrap();
+            peer.get_mut().write_all(b"{\"type\":\"event\",\"event\":\"state-changed\",\"state\":\"running\"}\n{\"type\":").await.unwrap();
+            assert!(matches!(received.recv().await, Some(SvcEvent::StateChanged { state: SupervisorState::Running })));
+            visibility.send(true).unwrap();
+            command.clear();
+            peer.read_line(&mut command).await.unwrap();
+            assert!(matches!(serde_json::from_str(&command), Ok(ClientMessage::Subscribe { state_only: false })));
+            peer.get_mut().write_all(b"\"event\",\"event\":\"tgproxy-state\",\"state\":\"stopped\"}\n").await.unwrap();
+            assert!(matches!(received.recv().await, Some(SvcEvent::TgproxyState { state: SupervisorState::Stopped })));
+            assert!(received.try_recv().is_err());
+            peer.get_mut().write_all(ack).await.unwrap();
+            peer.get_mut().write_all(clear).await.unwrap();
+            assert!(matches!(received.recv().await, Some(SvcEvent::LogSnapshotRequired)));
+            assert!(matches!(received.recv().await, Some(SvcEvent::LogsCleared { through: Some(9) })));
+            visibility.send(false).unwrap();
+            command.clear();
+            peer.read_line(&mut command).await.unwrap();
+            assert!(matches!(serde_json::from_str(&command), Ok(ClientMessage::Subscribe { state_only: true })));
+            peer.get_mut().write_all(b"{\"type\":\"response\",\"ok\":false}\n").await.unwrap();
+            assert!(task.await.unwrap().is_err());
+        }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    async fn pair() -> (SvcClient, BufReader<tokio::net::windows::named_pipe::NamedPipeServer>) {
+        use tokio::net::windows::named_pipe::ServerOptions;
+        let name = format!(r"\\.\pipe\zapret2-test-{}-{}", std::process::id(), rand::random::<u64>());
+        let server = ServerOptions::new().first_pipe_instance(true).create(&name).unwrap();
+        let client = ClientOptions::new().open(&name).unwrap();
+        server.connect().await.unwrap();
+        let svc = SvcClient {
+            io: Mutex::new(Some(BufReader::new(client))),
+            last_good: Mutex::new(None),
+        };
+        (svc, BufReader::new(server))
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn disconnected_status_keeps_the_last_preset_for_display_only() {
+        let (client, mut peer) = pair().await;
+        let backend = SupervisorBackend::Remote(Arc::new(client));
+        let reply = r#"{"type":"response","ok":true,"status":{"state":"running","pid":53,"active_strategy":"test","uptime_secs":3,"total_logs_buffered":0}}"#;
+        peer.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+        let (first, fresh) = backend.status_with_freshness().await;
+        assert!(fresh);
+        assert_eq!(first.active_strategy.as_deref(), Some("test"));
+        drop(peer);
+        let (cached, fresh) = backend.status_with_freshness().await;
+        assert!(!fresh);
+        assert_eq!(cached.active_strategy, first.active_strategy);
+        assert_eq!(cached.pid, first.pid);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn log_failures_are_distinct_from_empty_or_cleared_logs() {
+        let (client, mut peer) = pair().await;
+        let backend = SupervisorBackend::Remote(Arc::new(client));
+        let answer = async {
+            let mut line = String::new();
+            peer.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::GetLogs { limit: 200 })));
+            peer.get_mut().write_all(b"{\"type\":\"response\",\"ok\":false,\"error\":\"unavailable\"}\n").await.unwrap();
+            line.clear();
+            peer.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::ClearLogs)));
+            drop(peer);
+        };
+        let requests = async {
+            assert_eq!(backend.recent_logs(200).await.unwrap_err(), "unavailable");
+            assert!(backend.clear_logs().await.is_err());
+        };
+        tokio::time::timeout(Duration::from_secs(2), async { tokio::join!(answer, requests) }).await.unwrap();
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn telegram_stop_completes_while_a_test_is_waiting_for_a_reply() {
+        let (main, mut control) = pair().await;
+        let (probe, mut diagnostics) = pair().await;
+        let status = r#"{"state":"running","pid":53,"active_strategy":"test","uptime_secs":3,"total_logs_buffered":0}"#;
+        let welcome = format!(r#"{{"type":"welcome","version":{PROTOCOL_VERSION},"app_version":"{APP_VERSION}","status":{status}}}"#);
+        let mut test = Box::pin(SvcClient::tgproxy_test_connection(async { Ok(probe) }));
+        let peer = async {
+            let mut line = String::new();
+            diagnostics.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::Hello { .. })));
+            diagnostics.get_mut().write_all(format!("{welcome}\n").as_bytes()).await.unwrap();
+            line.clear();
+            diagnostics.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::TgproxyTestConnection)));
+        };
+        tokio::select! {
+            result = &mut test => panic!("premature result: {result:?}"),
+            _ = peer => {}
+        }
+        let stop_peer = async {
+            let mut line = String::new();
+            control.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::TgproxyStop)));
+            control.get_mut().write_all(b"{\"type\":\"response\",\"ok\":true}\n").await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(2), async {
+            let (stop, ()) = tokio::join!(main.tgproxy_stop(), stop_peer);
+            stop.unwrap();
+        }).await.unwrap();
+        drop(diagnostics);
+        assert!(test.await.is_err());
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn broken_pipe_requires_a_compatible_handshake_and_never_replays_commands() {
+
+        let (client, mut old) = pair().await;
+        let mut line = String::new();
+        let mut stop = Box::pin(client.stop());
+        tokio::select! {
+            res = &mut stop => panic!("unexpected reply: {res:?}"),
+            read = old.read_line(&mut line) => assert!(read.unwrap() > 0),
+        }
+        drop(old);
+        assert!(stop.await.is_err());
+        assert!(client.tgproxy_get_status().await.is_err());
+        let status = r#"{"state":"stopped","pid":null,"active_strategy":null,"uptime_secs":0,"total_logs_buffered":0}"#;
+        for (version, accepted) in [("0.1.0", false), (APP_VERSION, true)] {
+            let (fresh, mut server) = pair().await;
+            let welcome = format!(r#"{{"type":"welcome","version":{PROTOCOL_VERSION},"app_version":"{version}","status":{status}}}"#);
+            server.get_mut().write_all(format!("{welcome}\n").as_bytes()).await.unwrap();
+            assert_eq!(client.reconnect(async { Ok(fresh) }).await, accepted);
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::Hello { .. })));
+            if !accepted {
+                assert!(client.get_status().await.is_err());
+                continue;
+            }
+            assert!(!client.reconnect(async { panic!("healthy pipe was replaced") }).await);
+            let reply = format!(r#"{{"type":"response","ok":true,"status":{status}}}"#);
+            server.get_mut().write_all(format!("{reply}\n").as_bytes()).await.unwrap();
+            assert_eq!(client.get_status().await.unwrap().state, crate::engine::SupervisorState::Stopped);
+            line.clear();
+            server.read_line(&mut line).await.unwrap();
+            assert!(matches!(serde_json::from_str(&line), Ok(ClientMessage::GetStatus)));
+        }
+    }
+
+    #[tokio::test]
+    async fn cancelled_exchange_cannot_lend_its_reply_to_a_waiter() {
+        let (client, server) = tokio::io::duplex(512);
+        let connection = Mutex::new(Some(BufReader::new(client)));
+        let mut server = BufReader::new(server);
+        let mut command = String::new();
+        let mut first = Box::pin(SvcClient::roundtrip_io(&connection, &ClientMessage::GetStatus));
+        tokio::select! {
+            result = &mut first => panic!("no response sent: {result:?}"),
+            read = server.read_line(&mut command) => assert!(read.unwrap() > 0),
+        }
+        let mut queued = Box::pin(SvcClient::roundtrip_io(&connection, &ClientMessage::Stop));
+        tokio::select! {
+            biased;
+            result = &mut queued => panic!("request not serialized: {result:?}"),
+            _ = std::future::ready(()) => {}
+        }
+        server.get_mut().write_all(b"{\"type\":\"response\",\"ok\":true}\n").await.unwrap();
+        drop(first);
+        assert_eq!(queued.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        command.clear();
+        assert_eq!(server.read_line(&mut command).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn service_rejection_preserves_the_next_exchange() {
+        let (client, mut server) = tokio::io::duplex(512);
+        let connection = Mutex::new(Some(BufReader::new(client)));
+        server.write_all(b"{\"type\":\"response\",\"ok\":false,\"error\":\"busy\"}\n{\"type\":\"response\",\"ok\":true}\n").await.unwrap();
+        let first = SvcClient::roundtrip_io(&connection, &ClientMessage::GetStatus).await.unwrap();
+        assert_eq!(SvcClient::into_response(first).unwrap_err(), "busy");
+        let second = SvcClient::roundtrip_io(&connection, &ClientMessage::GetStatus).await.unwrap();
+        assert!(SvcClient::into_response(second).is_ok());
+    }
+
     #[test]
     fn stale_when_svc_older() {
         assert!(svc_is_stale("1.4.0", "1.5.0"));
@@ -1171,11 +1374,13 @@ mod tests {
         // Semver: 1.5.0-rc1 < 1.5.0, so an rc svc is stale under a
         // release GUI; a release svc is never stale under an rc GUI.
         assert!(svc_is_stale("1.5.0-rc1", "1.5.0"));
-        assert!(svc_is_stale("1.5.0+build", "1.5.0"));
+        assert!(!svc_is_stale("1.5.0+build", "1.5.0"));
         assert!(!svc_is_stale("1.5.0", "1.5.0-rc1"));
-        // Suffix contents are not compared: two suffixed builds with
-        // equal cores count as equal.
-        assert!(!svc_is_stale("1.5.0-rc1", "1.5.0-rc2"));
+        assert!(svc_is_stale("1.5.0-rc1", "1.5.0-rc2"));
+        assert!(svc_is_stale("1.6.0", "1.7.0-beta.1"));
+        assert!(!svc_is_stale("1.7.0-beta.1", "1.7.0-beta.1"));
+        assert!(svc_is_stale("1.7.0-beta.2", "1.7.0-beta.10"));
+        assert!(!svc_is_stale("1.7.0-beta.10", "1.7.0-beta.2"));
         // The numeric core still decides first.
         assert!(svc_is_stale("1.4.0-rc1", "1.5.0"));
         assert!(!svc_is_stale("1.6.0-rc1", "1.5.0"));
@@ -1196,7 +1401,7 @@ mod tests {
         // against a tiny GUI version.
         assert!(svc_is_stale("4294967296.0.0", "1.5.0"));
         assert!(svc_is_stale("4294967296.0.0", "0.0.1"));
-        // An empty suffix still counts as a pre-release marker.
+        // An empty suffix is invalid, so the service is stale.
         assert!(svc_is_stale("1.4.0-", "1.4.0"));
     }
 

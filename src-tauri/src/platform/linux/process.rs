@@ -362,6 +362,18 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
 
                             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or(filename_str);
                             let id = stem.replace("zapret-", "");
+                            // The window-size preset is Windows-only: it
+                            // needs the SERVER's SYN-ACK and it sends a
+                            // client-bound RST, both of which arrive in
+                            // the incoming direction. Our Linux capture
+                            // is a single nftables rule on `hook output`,
+                            // so neither ever reaches the Lua instance.
+                            // Listing it there would offer a preset that
+                            // looks installed and does nothing, so it is
+                            // skipped instead.
+                            if id == "wssize" {
+                                continue;
+                            }
                             if list.iter().any(|s| s.id == id || s.filename == filename_str) {
                                 continue;
                             }
@@ -394,6 +406,14 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
                                     "zapret2 SNI-граница".into(),
                                     "Резка TLS по границе SNI-расширения: расширение с именем сайта уходит отдельным сегментом, плюс стандартный фейк.".into(),
                                 ),
+                                "prism" => (
+                                    "zapret2 Prism".into(),
+                                    "Разделяет запрос после первого байта и внутри домена. Без перекрытий и дополнительных TCP-фейков. Голос и QUIC используют стандартный профиль.".into(),
+                                ),
+                                "orbit" => (
+                                    "zapret2 Orbit".into(),
+                                    "Отправляет части запроса в обратном порядке. Если имя домена не найдено, разделяет только после первого байта.".into(),
+                                ),
                                 "firstbyte" => (
                                     "zapret2 Первый байт".into(),
                                     "Первый байт ClientHello уходит отдельным сегментом, остальное целиком: минимальная резка при полном фейке.".into(),
@@ -401,6 +421,10 @@ pub fn discover_strategies() -> Result<Vec<LuaStrategy>, ProcessError> {
                                 "syndata" => (
                                     "zapret2 SYN-данные".into(),
                                     "Фейковый ClientHello уезжает прямо в SYN-пакете, до основного трафика: DPI теряет начало потока.".into(),
+                                ),
+                                "clone" => (
+                                    "zapret2 Клон ClientHello".into(),
+                                    "Фейк собирается из настоящего ClientHello этого соединения: сохраняются шифры, расширения и отпечаток JA3/JA4, меняются только random и SNI. Статичный дамп DPI выучивает, клон - нет.".into(),
                                 ),
                                 "ipfrag" => (
                                     "zapret2 IP-фрагменты".into(),
@@ -570,7 +594,9 @@ pub async fn stop_winws2_gracefully(
 /// death and failed starts — see `platform::nftables`), so this
 /// best-effort pre-retry reset hook has no Linux state to clean and
 /// stays an explicit no-op.
-pub async fn cleanup_windivert_driver() {}
+pub async fn cleanup_windivert_driver() -> Result<(), String> {
+    Ok(())
+}
 
 /// Verifies through `/proc/<pid>/exe` that the process image file name
 /// still matches the expected executable name.
@@ -591,6 +617,59 @@ pub fn process_image_matches(pid: u32, expected_exe_name: &str) -> bool {
         .unwrap_or_default()
         .trim_end_matches(" (deleted)");
     name == expected_exe_name
+}
+
+/// Terminates only processes from this install and waits for their `/proc` entry
+/// to disappear before the caller tears down packet-filtering state.
+pub fn terminate_processes_at_paths(
+    paths: &[PathBuf],
+    wait_timeout: Duration,
+) -> Result<usize, String> {
+    let expected: Vec<PathBuf> = paths
+        .iter()
+        .filter_map(|p| fs::canonicalize(p).ok())
+        .collect();
+    let mut terminated = 0usize;
+    let mut errors = Vec::new();
+    let entries = match fs::read_dir("/proc") {
+        Ok(entries) => entries,
+        Err(e) => return Err(e.to_string()),
+    };
+
+    for entry in entries.flatten() {
+        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
+            continue;
+        };
+        if pid <= 1 || pid == std::process::id() {
+            continue;
+        }
+        let Ok(exe) = fs::read_link(entry.path().join("exe")) else {
+            continue;
+        };
+        if !expected.contains(&exe) {
+            continue;
+        }
+        if unsafe { libc::kill(pid as i32, libc::SIGKILL) } != 0 {
+            errors.push(format!("PID {pid}: {}", io::Error::last_os_error()));
+            continue;
+        }
+
+        let deadline = std::time::Instant::now() + wait_timeout;
+        while entry.path().join("exe").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        if entry.path().join("exe").exists() {
+            errors.push(format!("PID {pid} did not exit in time"));
+        } else {
+            terminated += 1;
+        }
+    }
+
+    if errors.is_empty() {
+        Ok(terminated)
+    } else {
+        Err(errors.join("; "))
+    }
 }
 
 /// Discovers and terminates any orphaned `nfqws2`/`nfqws` engine processes,

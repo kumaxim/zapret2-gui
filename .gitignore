@@ -5,6 +5,7 @@
 # Node / Frontend Build Outputs
 node_modules/
 dist/
+dist-demo/
 dist-ssr/
 *.local
 npm-debug.log*
@@ -29,6 +30,7 @@ src-tauri/target/
 # Linux engine binary has no extension; fetched by scripts/setup_binaries.sh
 bin/nfqws2
 release-pkg/
+installer-output/
 *-release/
 v*-release/
 
@@ -70,3 +72,9 @@ src-tauri/lists
 .DS_Store
 Thumbs.db
 Desktop.ini
+
+# macOS build products
+/bin/tpws
+/bin/tpws-LICENSE.txt
+/src-tauri/macos-packages/
+/src-tauri/gen/schemas/macOS-schema.json

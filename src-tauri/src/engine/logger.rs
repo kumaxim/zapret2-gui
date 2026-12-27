@@ -1,7 +1,7 @@
 //! High-Performance Persistent File Logger for zapret2 Supervisor
 //!
 //! Features:
-//! - Thread-safe, non-blocking disk persistence for all engine & supervisor events.
+//! - Thread-safe, buffered disk persistence for engine & supervisor events.
 //! - Automatic directory detection (`./logs` adjacent to executable or working directory).
 //! - Graceful fallback to `%LOCALAPPDATA%\zapret2\logs` if the working directory is read-only.
 //! - Timestamped ISO formatting: `[YYYY-MM-DD HH:MM:SS.mmm] [LEVEL] message`.
@@ -9,13 +9,15 @@
 //! - Native Windows Explorer integration (`open_logs_folder`).
 
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
+use std::io::{BufWriter, Write};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use parking_lot::Mutex;
+use tokio::io::{AsyncBufRead, AsyncBufReadExt};
 
 /// Creation flag to spawn helper processes without a console window.
 #[cfg(windows)]
@@ -24,12 +26,61 @@ const CREATE_NO_WINDOW: u32 = 0x08000000;
 /// Maximum log file size before rotation (5 MB).
 const MAX_LOG_SIZE_BYTES: u64 = 5 * 1024 * 1024;
 
+// Child output can use a Windows code page and can arrive without a newline.
+// Bound both the raw scratch buffer and the decoded message kept in the ring.
+const MAX_LINE_BYTES: usize = 8 * 1024;
+pub(crate) const TRUNCATED: &str = " … [truncated]";
+
+pub(super) fn bounded_message(text: &str) -> String {
+    if text.len() <= MAX_LINE_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_LINE_BYTES - TRUNCATED.len();
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{TRUNCATED}", &text[..end])
+}
+
+/// Drain the entire line even after reaching the cap. Otherwise the tail would
+/// be logged as a separate message and could hide the next real diagnostic.
+pub(super) async fn read_engine_line<R: AsyncBufRead + Unpin>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> std::io::Result<Option<String>> {
+    scratch.clear();
+    loop {
+        let chunk = reader.fill_buf().await?;
+        if chunk.is_empty() {
+            if scratch.is_empty() {
+                return Ok(None);
+            }
+            break;
+        }
+        let newline = chunk.iter().position(|&byte| byte == b'\n');
+        let len = newline.unwrap_or(chunk.len());
+        // One extra byte distinguishes an exact fit followed by CRLF from
+        // truncation. Keep another so a discarded tail cannot look like CRLF.
+        let keep = len.min(MAX_LINE_BYTES + 2 - scratch.len());
+        scratch.extend_from_slice(&chunk[..keep]);
+        reader.consume(len + usize::from(newline.is_some()));
+        if newline.is_some() {
+            if scratch.last() == Some(&b'\r') {
+                scratch.pop();
+            }
+            break;
+        }
+    }
+    Ok(Some(bounded_message(&String::from_utf8_lossy(scratch))))
+}
+
 /// Central file logger singleton for the supervisor.
 pub struct FileLogger {
     log_dir: PathBuf,
     current_file: PathBuf,
-    writer: Mutex<Option<File>>,
+    writer: Mutex<Option<BufWriter<File>>>,
     bytes_written: AtomicUsize,
+    dirty: Arc<tokio::sync::Notify>,
 }
 
 impl FileLogger {
@@ -37,7 +88,10 @@ impl FileLogger {
     pub fn new() -> Self {
         let log_dir = Self::resolve_log_directory();
         let _ = fs::create_dir_all(&log_dir);
+        Self::in_directory(log_dir)
+    }
 
+    fn in_directory(log_dir: PathBuf) -> Self {
         let current_file = log_dir.join("zapret2.log");
         let initial_bytes = current_file.metadata().map(|m| m.len() as usize).unwrap_or(0);
 
@@ -50,12 +104,33 @@ impl FileLogger {
         let logger = Self {
             log_dir,
             current_file,
-            writer: Mutex::new(file_opt),
+            writer: Mutex::new(file_opt.map(BufWriter::new)),
             bytes_written: AtomicUsize::new(initial_bytes),
+            dirty: Arc::default(),
         };
 
         logger.write_entry("INFO", "=== zapret2 Supervisor Logging Session Started ===");
         logger
+    }
+
+    /// Schedule one flush after the first buffered write. A quiet supervisor
+    /// doesn't need a periodic timer. The task never owns the last writer.
+    pub fn spawn_flush_worker(self: &Arc<Self>) {
+        self.spawn_flush_worker_after(std::time::Duration::from_secs(5));
+    }
+
+    fn spawn_flush_worker_after(self: &Arc<Self>, delay: std::time::Duration) {
+        let logger = Arc::downgrade(self);
+        let dirty = self.dirty.clone();
+        tokio::spawn(async move {
+            loop {
+                dirty.notified().await;
+                if logger.strong_count() == 0 { break; }
+                tokio::time::sleep(delay).await;
+                let Some(writer) = logger.upgrade() else { break };
+                writer.flush();
+            }
+        });
     }
 
     /// Resolves the optimal log directory.
@@ -157,17 +232,16 @@ impl FileLogger {
 
     /// Appends a structured log entry to `zapret2.log`, triggering rotation if size exceeds limit.
     ///
-    /// Writes are buffered by the OS: there is intentionally NO per-line `flush()` here
-    /// (a syscall per log line while holding a blocking mutex). Call [`Self::flush`]
-    /// to force buffered data to disk — it runs automatically on rotation and on a
-    /// periodic timer owned by the supervisor.
+    /// Batch normal traffic in memory. Preserve errors immediately even on abrupt exit.
     pub fn write_entry(&self, level: &str, message: &str) {
         let timestamp = Self::format_now();
-        let line = format!("[{}] [{}] {}\n", timestamp, level.to_uppercase(), message);
+        let level = level.to_ascii_uppercase();
+        let line = format!("[{timestamp}] [{level}] {message}\n");
         let line_bytes = line.as_bytes();
 
         let mut guard = self.writer.lock();
         if let Some(file) = guard.as_mut() {
+            let was_empty = file.buffer().is_empty();
             if file.write_all(line_bytes).is_ok() {
                 let current_size = self.bytes_written.fetch_add(line_bytes.len(), Ordering::Relaxed) + line_bytes.len();
 
@@ -177,6 +251,10 @@ impl FileLogger {
                     let _ = file.flush();
                     Self::rotate_locked(&mut guard, &self.log_dir, &self.current_file);
                     self.bytes_written.store(0, Ordering::Relaxed);
+                } else if matches!(level.as_str(), "ERROR" | "STDERR") {
+                    let _ = file.flush();
+                } else if was_empty && !file.buffer().is_empty() {
+                    self.dirty.notify_one();
                 }
             }
         }
@@ -184,7 +262,7 @@ impl FileLogger {
 
     /// Performs the log rotation; caller must hold the writer lock.
     fn rotate_locked(
-        guard: &mut parking_lot::MutexGuard<Option<File>>,
+        guard: &mut parking_lot::MutexGuard<Option<BufWriter<File>>>,
         log_dir: &Path,
         current_file: &Path,
     ) {
@@ -200,10 +278,10 @@ impl FileLogger {
             .open(current_file)
             .ok();
 
-        **guard = new_file;
+        **guard = new_file.map(BufWriter::new);
     }
 
-    /// Forces any OS-buffered log data to disk.
+    /// Pass buffered lines to the OS.
     pub fn flush(&self) {
         if let Some(file) = self.writer.lock().as_mut() {
             let _ = file.flush();
@@ -212,6 +290,7 @@ impl FileLogger {
 
     /// Retrieves the path to the current log file.
     pub fn get_log_file_path(&self) -> PathBuf {
+        self.flush();
         self.current_file.clone()
     }
 
@@ -277,6 +356,61 @@ impl FileLogger {
 
     /// Opens the logs directory in Windows Explorer.
     pub fn open_in_explorer(&self) -> Result<PathBuf, String> {
+        self.flush();
         Self::open_dir_in_explorer(&self.log_dir)
+    }
+}
+
+impl Drop for FileLogger {
+    fn drop(&mut self) {
+        self.dirty.notify_one();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn engine_log_survives_invalid_bytes_and_drains_oversized_lines() {
+        let mut data = b"bad\xffbyte\r\n\n".to_vec();
+        data.extend_from_slice("я".repeat(MAX_LINE_BYTES / 2).as_bytes());
+        data.extend_from_slice(b"\r\n");
+        data.extend_from_slice("京".repeat(100_000).as_bytes());
+        data.extend_from_slice(b"\nnext error\nlast line");
+        let mut reader = tokio::io::BufReader::with_capacity(37, data.as_slice());
+        let mut scratch = Vec::new();
+        for expected in ["bad�byte", ""] {
+            assert_eq!(read_engine_line(&mut reader, &mut scratch).await.unwrap().as_deref(), Some(expected));
+        }
+        let exact = read_engine_line(&mut reader, &mut scratch).await.unwrap().unwrap();
+        assert_eq!(exact, "я".repeat(MAX_LINE_BYTES / 2));
+        let long = read_engine_line(&mut reader, &mut scratch).await.unwrap().unwrap();
+        assert!(long.len() <= MAX_LINE_BYTES && long.ends_with(TRUNCATED));
+        assert!(!long.contains('�'));
+        assert!(scratch.len() <= MAX_LINE_BYTES + 2);
+        for expected in [Some("next error"), Some("last line"), None] {
+            assert_eq!(read_engine_line(&mut reader, &mut scratch).await.unwrap().as_deref(), expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn buffered_log_is_flushed_after_a_write_without_an_idle_poll() {
+        let dir = std::env::temp_dir().join(format!("zapret-log-flush-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let logger = Arc::new(FileLogger::in_directory(dir.clone()));
+        let path = logger.current_file.clone();
+        logger.write_entry("INFO", "flush verification marker");
+        logger.spawn_flush_worker_after(std::time::Duration::from_millis(5));
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            loop {
+                if fs::read_to_string(&path).is_ok_and(|contents| contents.contains("flush verification marker")) {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+            }
+        }).await.unwrap();
+        drop(logger);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

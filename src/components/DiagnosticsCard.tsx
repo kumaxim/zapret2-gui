@@ -1,11 +1,7 @@
 import React, { useState, useCallback } from "react";
+import { targets } from '../utils/probeHistory';
+import { ServiceCards } from './ServiceCards';
 import {
-  Youtube,
-  MessageSquare,
-  Volume2,
-  Send,
-  Twitter,
-  Globe,
   Activity,
   AlertCircle,
   RefreshCw,
@@ -20,7 +16,7 @@ import { DiagnosticsReport, ProbeMetric } from "../types";
 import { NavTab } from "./Sidebar";
 import { useI18n } from "../i18n";
 import { formatErrorMessage } from "../utils/error";
-import { useAutoTune } from "./AutoTuneModal";
+import { AUTO_TUNE_DEFAULT_GOAL, AutoTuneGoalSelect, useAutoTune, type AutoTuneGoal } from "./AutoTuneModal";
 import { ProbeStatusBadge } from "./ProbeStatusBadge";
 
 // The candidate list moved to AutoTuneModal.tsx with the cycle itself;
@@ -34,7 +30,7 @@ interface DiagnosticsCardProps {
   onSelectAndStartStrategy?: (strategyId: string) => void;
   onNavigateTab?: (tab: NavTab) => void;
   /** Redesign stage 5: "simple" renders four compact service cards
-   * (YouTube / Discord / Voice / Telegram) instead of the six
+   * (YouTube / Discord / Discord CDN / Telegram) instead of the six
    * detailed metric cards + custom ping. */
   variant?: "full" | "simple";
 }
@@ -50,11 +46,13 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
 
     // Visible error for user-initiated actions (previously only console.error)
     const [actionError, setActionError] = useState<string | null>(null);
+    const [autoTuneGoal, setAutoTuneGoal] = useState<AutoTuneGoal>(AUTO_TUNE_DEFAULT_GOAL);
 
     // Auto-tune cycle + results modal: shared with the dashboard via
     // useAutoTune; this card only hosts the header button and the
     // action-error banner the cycle reports into.
     const { isAutoTuning, startAutoTune, autoTuneModal } = useAutoTune({
+      goal: autoTuneGoal,
       onSelectAndStartStrategy,
       onNavigateTab,
       onError: setActionError,
@@ -77,131 +75,6 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
         setIsPingingCustom(false);
       }
     }, [customTarget]);
-
-    const renderMetricCard = (
-      title: string,
-      subtitle: string,
-      metric: ProbeMetric | undefined,
-      icon: React.ReactNode,
-      iconBg: string,
-      idx: number
-    ) => {
-      const m = metric || {
-        target: title,
-        status: "checking",
-        latency_ms: null,
-        dns_ms: null,
-        tcp_ms: null,
-        http_status: null,
-        packet_loss_pct: 0,
-        last_checked_epoch: 0,
-        ip_address: null,
-        message: t.diagnostics.checking,
-      };
-
-      return (
-        <div
-          className="t-card flex flex-col justify-between p-3.5 hover-lift hover:border-linestrong/80 stagger-item"
-          style={{ "--stagger-i": idx } as React.CSSProperties}
-        >
-          <div>
-            <div className="flex items-start gap-2 mb-2.5">
-              <div className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-control ${iconBg}`}>
-                {icon}
-              </div>
-              <div className="min-w-0">
-                <div className="text-xs font-semibold text-ink leading-snug line-clamp-2">{title}</div>
-                <div className="text-[10px] text-ink4 leading-snug line-clamp-2">{subtitle}</div>
-              </div>
-            </div>
-
-            {/* Metrics Breakdown Grid */}
-            <div className="grid grid-cols-3 gap-2 border-t border-raise/80 pt-2 text-[11px]">
-              <div>
-                <span className="text-ink5 block text-[10px]">{t.diagnostics.latency}</span>
-                <span className="font-mono font-medium text-ink2">
-                  {m.latency_ms !== null && m.latency_ms !== undefined ? `${m.latency_ms} ms` : "—"}
-                </span>
-              </div>
-              <div>
-                <span className="text-ink5 block text-[10px]">{t.diagnostics.dnsLatency}</span>
-                <span className="font-mono font-medium text-ink3">
-                  {m.dns_ms !== null && m.dns_ms !== undefined ? `${m.dns_ms} ms` : "—"}
-                </span>
-              </div>
-              <div>
-                <span className="text-ink5 block text-[10px]">{t.diagnostics.tcpLatency}</span>
-                <span className="font-mono font-medium text-ink3">
-                  {m.tcp_ms !== null && m.tcp_ms !== undefined ? `${m.tcp_ms} ms` : "—"}
-                </span>
-              </div>
-            </div>
-
-            <div className="mt-1.5 flex items-center justify-between text-[10px] text-ink4">
-              <span>
-                {m.http_status ? `HTTP ${m.http_status}` : ""} {m.ip_address ? `• ${m.ip_address}` : ""}
-              </span>
-              {m.packet_loss_pct > 0 && (
-                <span className="text-rose-400 font-medium">Loss: {m.packet_loss_pct}%</span>
-              )}
-            </div>
-          </div>
-
-          <div className="mt-2 flex items-center justify-between gap-2">
-            <span className="text-[10px] text-ink4 truncate" title={m.message}>
-              {m.message}
-            </span>
-            <span className="shrink-0"><ProbeStatusBadge status={m.status} /></span>
-          </div>
-        </div>
-      );
-    };
-
-    // Compact service card for the simple view: the dashboard's
-    // service-row pattern (icon, name, status word + latency).
-    const renderServiceMiniCard = (
-      name: string,
-      metric: ProbeMetric | undefined,
-      icon: React.ReactNode,
-      tileClass: string
-    ) => {
-      const st = metric?.status ?? "checking";
-      const word =
-        st === "operational"
-          ? t.dashboard.svcWorks
-          : st === "degraded"
-            ? t.dashboard.svcSlow
-            : st === "blocked"
-              ? t.dashboard.svcDown
-              : t.dashboard.svcChecking;
-      const dot =
-        st === "operational"
-          ? "bg-emerald-400"
-          : st === "degraded"
-            ? "bg-amber-400"
-            : st === "blocked"
-              ? "bg-rose-400"
-              : "bg-amber-400 animate-pulse";
-      return (
-        <div className="t-card p-2.5 flex items-center gap-3">
-          <div
-            className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-panel border ${tileClass}`}
-          >
-            {icon}
-          </div>
-          <div className="min-w-0">
-            <div className="text-xs font-semibold text-ink truncate">{name}</div>
-            <div className="text-[11px] text-ink4 mt-0.5 flex items-center gap-1.5">
-              <span className={`h-2 w-2 shrink-0 rounded-full ${dot}`} />
-              <span className="truncate">
-                {word}
-                {metric?.latency_ms != null ? ` ${metric.latency_ms} ms` : ""}
-              </span>
-            </div>
-          </div>
-        </div>
-      );
-    };
 
     // Shared by both variants: visible error for user-initiated
     // actions (auto-tune, custom ping).
@@ -241,47 +114,25 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
               )}
             </div>
 
-            <button
-              type="button"
-              onClick={startAutoTune}
-              disabled={isAutoTuning}
-              className="flex items-center gap-1.5 rounded-control border border-accent-line bg-accent-wash px-2.5 py-1 text-xs font-semibold text-accent-soft hover:bg-accent-fill/20 hover:text-ink transition-all cursor-pointer shadow-sm shadow-accent/10 disabled:opacity-50"
-            >
-              {isAutoTuning ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
-              ) : (
-                <Sparkles className="h-3.5 w-3.5 text-accent" />
-              )}
-              <span>{isAutoTuning ? t.diagnostics.autoTuneRunning : t.dashboard.autoTuneBtn}</span>
-            </button>
+            <div className="flex flex-wrap items-center gap-2">
+              <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
+              <button
+                type="button"
+                onClick={startAutoTune}
+                disabled={isAutoTuning}
+                className="flex items-center gap-1.5 rounded-control border border-accent-line bg-accent-wash px-2.5 py-1 text-xs font-semibold text-accent-soft hover:bg-accent-fill/20 hover:text-ink transition-all cursor-pointer shadow-sm shadow-accent/10 disabled:opacity-50"
+              >
+                {isAutoTuning ? (
+                  <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                ) : (
+                  <Sparkles className="h-3.5 w-3.5 text-accent" />
+                )}
+                <span>{isAutoTuning ? t.diagnostics.autoTuneRunning : t.dashboard.autoTuneBtn}</span>
+              </button>
+            </div>
           </div>
 
-          <div className="grid grid-cols-2 lg:grid-cols-4 gap-2.5">
-            {renderServiceMiniCard(
-              "YouTube",
-              report.youtube,
-              <Youtube className="h-4 w-4 text-red-400" />,
-              "bg-red-500/10 border-red-500/20 text-red-400"
-            )}
-            {renderServiceMiniCard(
-              "Discord",
-              report.discord,
-              <MessageSquare className="h-4 w-4 text-indigo-400" />,
-              "bg-indigo-500/10 border-indigo-500/20 text-indigo-300"
-            )}
-            {renderServiceMiniCard(
-              t.dashboard.svcVoice,
-              report.discord_voice,
-              <Volume2 className="h-4 w-4 text-violet-400" />,
-              "bg-violet-500/10 border-violet-500/20 text-violet-300"
-            )}
-            {renderServiceMiniCard(
-              "Telegram",
-              report.telegram,
-              <Send className="h-4 w-4 text-sky-400" />,
-              "bg-sky-500/10 border-sky-500/20 text-sky-300"
-            )}
-          </div>
+          <ServiceCards diagnostics={report} refreshing={isRefreshing}/>
 
           {autoTuneModal}
         </div>
@@ -309,72 +160,25 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
             )}
           </div>
 
-          <button
-            type="button"
-            onClick={startAutoTune}
-            disabled={isAutoTuning}
-            className="flex items-center gap-1.5 rounded-control border border-accent-line bg-accent-wash px-2.5 py-1 text-xs font-semibold text-accent-soft hover:bg-accent-fill/20 hover:text-ink transition-all cursor-pointer shadow-sm shadow-accent/10 disabled:opacity-50"
-          >
-            {isAutoTuning ? (
-              <Loader2 className="h-3.5 w-3.5 animate-spin" />
-            ) : (
-              <Sparkles className="h-3.5 w-3.5 text-accent" />
-            )}
-            <span>{isAutoTuning ? t.diagnostics.autoTuneRunning : t.diagnostics.autoTuneBtn}</span>
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <AutoTuneGoalSelect value={autoTuneGoal} onChange={setAutoTuneGoal} disabled={isAutoTuning} />
+            <button
+              type="button"
+              onClick={startAutoTune}
+              disabled={isAutoTuning}
+              className="flex items-center gap-1.5 rounded-control border border-accent-line bg-accent-wash px-2.5 py-1 text-xs font-semibold text-accent-soft hover:bg-accent-fill/20 hover:text-ink transition-all cursor-pointer shadow-sm shadow-accent/10 disabled:opacity-50"
+            >
+              {isAutoTuning ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Sparkles className="h-3.5 w-3.5 text-accent" />
+              )}
+              <span>{isAutoTuning ? t.diagnostics.autoTuneRunning : t.diagnostics.autoTuneBtn}</span>
+            </button>
+          </div>
         </div>
 
-        {/* 6 Monitored Target Cards */}
-        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
-          {renderMetricCard(
-            t.diagnostics.youtubeTitle,
-            t.diagnostics.youtubeSubtitle,
-            report.youtube,
-            <Youtube className="h-4 w-4 text-red-400" />,
-            "bg-red-500/15",
-            0
-          )}
-          {renderMetricCard(
-            t.diagnostics.discordTitle,
-            t.diagnostics.discordSubtitle,
-            report.discord,
-            <MessageSquare className="h-4 w-4 text-indigo-400" />,
-            "bg-indigo-500/15",
-            1
-          )}
-          {renderMetricCard(
-            t.diagnostics.discordVoiceTitle,
-            t.diagnostics.discordVoiceSubtitle,
-            report.discord_voice,
-            <Volume2 className="h-4 w-4 text-violet-400" />,
-            "bg-violet-500/15",
-            2
-          )}
-          {renderMetricCard(
-            t.diagnostics.telegramTitle,
-            t.diagnostics.telegramSubtitle,
-            report.telegram,
-            <Send className="h-4 w-4 text-sky-400" />,
-            "bg-sky-500/15",
-            3
-          )}
-          {renderMetricCard(
-            t.diagnostics.twitterTitle,
-            t.diagnostics.twitterSubtitle,
-            report.twitter,
-            <Twitter className="h-4 w-4 text-accent" />,
-            "bg-accent-wash",
-            4
-          )}
-          {renderMetricCard(
-            t.diagnostics.cloudflareTitle,
-            t.diagnostics.cloudflareSubtitle,
-            report.cloudflare,
-            <Globe className="h-4 w-4 text-amber-400" />,
-            "bg-amber-500/15",
-            5
-          )}
-        </div>
+        <ServiceCards diagnostics={report} shown={targets} detailed refreshing={isRefreshing}/>
 
         {/* Custom Target Latency & DPI Probe */}
         <div className="rounded-panel border border-line bg-cardin p-3.5">
@@ -419,26 +223,26 @@ export const DiagnosticsCard: React.FC<DiagnosticsCardProps> = React.memo(
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-2 text-[11px] border-t border-raise/80 pt-2">
                 <div>
-                  <span className="text-ink5 block text-[10px]">{t.diagnostics.latency}</span>
+                  <span className="text-ink4 block">{t.diagnostics.latency}</span>
                   <span className="font-mono font-medium text-accent-soft">
-                    {customMetric.latency_ms !== null ? `${customMetric.latency_ms} ms` : "—"}
+                    {customMetric.latency_ms != null ? `${customMetric.latency_ms} ${t.diagnostics.ms}` : "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-ink5 block text-[10px]">{t.diagnostics.dnsLatency}</span>
+                  <span className="text-ink4 block">{t.diagnostics.dnsLatency}</span>
                   <span className="font-mono font-medium text-ink3">
-                    {customMetric.dns_ms !== null ? `${customMetric.dns_ms} ms` : "—"}
+                    {customMetric.dns_ms != null ? `${customMetric.dns_ms} ${t.diagnostics.ms}` : "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-ink5 block text-[10px]">{t.diagnostics.tcpLatency}</span>
+                  <span className="text-ink4 block">{t.diagnostics.httpStatus}</span>
                   <span className="font-mono font-medium text-ink3">
-                    {customMetric.tcp_ms !== null ? `${customMetric.tcp_ms} ms` : "—"}
+                    {customMetric.http_status ?? "—"}
                   </span>
                 </div>
                 <div>
-                  <span className="text-ink5 block text-[10px]">{t.diagnostics.ipAddress}</span>
-                  <span className="font-mono text-ink3">
+                  <span className="text-ink4 block">{t.diagnostics.ipAddress}</span>
+                  <span className="font-mono text-ink3 break-all">
                     {customMetric.ip_address || "—"}
                   </span>
                 </div>

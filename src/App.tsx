@@ -1,38 +1,43 @@
 import React, { useState, useEffect, useRef, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { AnimatePresence, motion, MotionConfig } from "framer-motion";
+import { AnimatePresence, motion } from "framer-motion";
 import {
   SupervisorStatus,
+  EngineViewStatus,
+  EngineSnapshot,
+  ClassifierSession,
   DiagnosticsReport,
   LuaStrategy,
-  LogEntry,
-  SystemStatusResponse,
   SupervisorStatusResponse,
   ConflictItem,
   SplitTunnelMode,
   AppSettings,
-  ListSyncReport,
+  AutostartStatus,
+  SupervisorState,
   UpdateInfo,
   UpdateProgress,
   UpdatePrefs,
   SidecarStatusView,
 } from "./types";
-import { Sidebar, NavTab } from "./components/Sidebar";
+import { Sidebar, NavTab, NAV_ORDER } from "./components/Sidebar";
+import { createEngineUptime, UptimeContext } from './components/EngineUptime';
+import { ThemeContext, ThemeId, applyTheme, readStoredTheme } from "./utils/theme";
+import { useUiScale, uiScaleStyle } from "./utils/uiScale";
+import { acceptReport, defaultTargets, initialProbes, targets, type Target } from './utils/probeHistory';
 import { TopBar } from "./components/TopBar";
-import { CommandPalette } from "./components/CommandPalette";
 import { useAutoTune } from "./components/AutoTuneModal";
 import { ConflictBanner } from "./components/ConflictBanner";
 import { UpdateBanner } from "./components/UpdateBanner";
-import { UpdateDialog, UpdatePhase } from "./components/UpdateDialog";
+import type { UpdatePhase } from "./components/UpdateDialog";
 import { ErrorBoundary } from "./components/ErrorBoundary";
 import { DashboardView } from "./components/views/DashboardView";
-import { PresetsView } from "./components/views/PresetsView";
-import { DnsView } from "./components/views/DnsView";
-import { DiagnosticsLogsView } from "./components/views/DiagnosticsLogsView";
-import { SettingsView } from "./components/views/SettingsView";
+import { FeedbackEngine } from './components/ServiceFeedback';
+import { TelegramView } from "./components/views/TelegramView";
+import { ExpertJump, type ExpertDestination } from './components/ExpertNav';
+import { readLayout } from './components/ExpertLayout';
 import { AlertCircle, CheckCircle2, ShieldAlert, X } from "lucide-react";
-import { I18nProvider, useI18n } from "./i18n";
+import { useI18n } from "./i18n";
 import { formatErrorMessage } from "./utils/error";
 import { notifyUser, setNotificationsEnabled } from "./utils/notify";
 import {
@@ -44,14 +49,54 @@ import {
   readDraftAccent,
 } from "./utils/accent";
 import { useWatchdog } from "./utils/useWatchdog";
+import { networkSnapshot, readNetwork, useNetwork } from './utils/network';
+import { EngineLogContext, useEngineLogs } from './utils/useEngineLogs';
+import { isProbeCycleRunning, onProbeCycleEnd } from "./utils/watchdog";
 import { save } from "@tauri-apps/plugin-dialog";
+
+const CommandPalette = React.lazy(() => import('./components/CommandPalette').then(m => ({ default: m.CommandPalette })));
+const UpdateDialog = React.lazy(() => import('./components/UpdateDialog').then(m => ({ default: m.UpdateDialog })));
+const PresetsView = React.lazy(() => import("./components/views/PresetsView").then(m => ({ default: m.PresetsView })));
+const DnsView = React.lazy(() => import("./components/views/DnsView").then(m => ({ default: m.DnsView })));
+const DiagnosticsLogsView = React.lazy(() => import("./components/views/DiagnosticsLogsView").then(m => ({ default: m.DiagnosticsLogsView })));
+const SettingsView = React.lazy(() => import("./components/views/SettingsView").then(m => ({ default: m.SettingsView })));
 
 const EXPERT_MODE_STORAGE_KEY = "zapret2.expert_mode";
 
-const AppContent: React.FC = () => {
+const EASE_OUT = [0.22, 1, 0.36, 1] as const;
+const pageVariants = {
+  enter: (dir: number) => ({ opacity: 0, y: dir * 7 }),
+  center: { opacity: 1, y: 0, transition: { duration: 0.2, ease: EASE_OUT } },
+  exit: { opacity: 0, transition: { duration: 0.075 } },
+};
+
+export const App: React.FC = () => {
+  const network = useNetwork();
+  useEffect(() => {
+    const refresh = () => { if (!document.hidden) void readNetwork().catch(() => {}); };
+    refresh();
+    const timer = window.setInterval(refresh, 30_000);
+    document.addEventListener('visibilitychange', refresh);
+    return () => { window.clearInterval(timer); document.removeEventListener('visibilitychange', refresh); };
+  }, []);
   const { t } = useI18n();
 
   const [activeTab, setActiveTab] = useState<NavTab>("dashboard");
+  const pendingJump = useRef<ExpertDestination | null>(null);
+  const openSection = useCallback((tab: NavTab, target: ExpertDestination) => {
+    pendingJump.current = target;
+    setActiveTab(tab);
+  }, []);
+  const expertJump = React.useMemo(() => ({ open: openSection, pending: pendingJump }), [openSection]);
+  // Page transitions slide the way the sidebar moves: down the list →
+  // the new page comes from below, up the list → from above.
+  const lastTabRef = useRef<NavTab>(activeTab);
+  const tabDirRef = useRef(1);
+  if (lastTabRef.current !== activeTab) {
+    tabDirRef.current = NAV_ORDER.indexOf(activeTab) >= NAV_ORDER.indexOf(lastTabRef.current) ? 1 : -1;
+    lastTabRef.current = activeTab;
+  }
+  const tabDir = tabDirRef.current;
   // Shell view mode (Простой вид / Эксперт). Stage 1 of the redesign:
   // the flag only lives in the shell and is handed to the views; what it
   // shows/hides inside each view lands in later stages. Persisted in
@@ -65,6 +110,7 @@ const AppContent: React.FC = () => {
       return false;
     }
   });
+  const [expertLayout, setExpertLayout] = useState(readLayout);
   const handleExpertModeChange = useCallback((expert: boolean) => {
     setExpertMode(expert);
     try {
@@ -85,6 +131,13 @@ const AppContent: React.FC = () => {
       if ((e.ctrlKey || e.metaKey) && e.code === "KeyK") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
+        return;
+      }
+      const m = /^Digit([1-9])$/.exec(e.code);
+      const tab = m && NAV_ORDER[Number(m[1]) - 1];
+      if ((e.ctrlKey || e.metaKey) && !e.shiftKey && !e.altKey && tab) {
+        e.preventDefault();
+        setActiveTab(tab);
       }
     };
     window.addEventListener("keydown", onKey);
@@ -96,52 +149,46 @@ const AppContent: React.FC = () => {
   // in zapret2-svc). Defaults to true so the gate behaves as before
   // until the first status poll answers.
   const [adminGateApplicable, setAdminGateApplicable] = useState<boolean>(true);
-  const [status, setStatus] = useState<SupervisorStatus>({
+  const [uptime] = useState(createEngineUptime);
+  const statusRevision = useRef(0);
+  // Optimistic UI updates and state-only events can still carry the last run's preset.
+  const [engineConfirmed, setEngineConfirmed] = useState(false);
+  const [status, setStatus] = useState<EngineViewStatus>({
     state: "stopped",
     pid: null,
     active_strategy: null,
-    active_transport: null,
-    binary_path: null,
-    uptime_secs: 0,
-    total_logs_buffered: 0,
     last_engine_error: null,
   });
 
-  const [diagnostics, setDiagnostics] = useState<DiagnosticsReport>({
-    youtube: {
-      target: "YouTube / GoogleVideo",
-      status: "checking",
-      latency_ms: null,
-      packet_loss_pct: 0,
-      last_checked_epoch: 0,
-      message: "Initializing probe...",
-    },
-    discord: {
-      target: "Discord Voice / Gateway",
-      status: "checking",
-      latency_ms: null,
-      packet_loss_pct: 0,
-      last_checked_epoch: 0,
-      message: "Initializing probe...",
-    },
-    timestamp: 0,
-  });
+  const [{ diagnostics, history }, setDiagnostics] = React.useReducer(acceptReport, initialProbes);
 
   const [strategies, setStrategies] = useState<LuaStrategy[]>([]);
+  // Recovery runs once per process and may finish after the user leaves
+  // Diagnostics. Keep the result here across tab, view and language changes.
+  const recoveryRequested = useRef(false);
+  const [recovery, setRecovery] = useState<Pick<ClassifierSession, 'strategy_id'> | null>(null);
+  useEffect(() => {
+    if (activeTab !== 'diagnostics' || recoveryRequested.current) return;
+    recoveryRequested.current = true;
+    invoke<ClassifierSession | null>('take_classifier_restored').then(session => {
+      if (session?.was_engine_running) setRecovery({ strategy_id: session.strategy_id });
+    }).catch(() => { recoveryRequested.current = false; });
+  }, [activeTab]);
+  const dismissRecovery = useCallback(() => setRecovery(null), []);
   const [selectedStrategyId, setSelectedStrategyId] = useState<string>("flowseal-alt");
-  const [logs, setLogs] = useState<LogEntry[]>([]);
   const [conflicts, setConflicts] = useState<ConflictItem[]>([]);
+  const conflictRevision = useRef(0);
   const [isResolvingConflicts, setIsResolvingConflicts] = useState<boolean>(false);
   const [isStrayCleaning, setIsStrayCleaning] = useState<boolean>(false);
   const [errorAlert, setErrorAlert] = useState<string | null>(null);
   const [successAlert, setSuccessAlert] = useState<string | null>(null);
   const [isRefreshingProbes, setIsRefreshingProbes] = useState<boolean>(false);
-  const [isAutostart, setIsAutostart] = useState<boolean>(false);
-  const [isTogglingAutostart, setIsTogglingAutostart] = useState<boolean>(false);
+  const [autostart, setAutostart] = useState<AutostartStatus | null>(null);
+  const [isTogglingAutostart, setIsTogglingAutostart] = useState(true);
   const [notificationsOn, setNotificationsOn] = useState<boolean>(true);
   const [isTogglingNotifications, setIsTogglingNotifications] = useState<boolean>(false);
-  // Strategy watchdog (defaults match the backend serde defaults).
-  const [watchdogOn, setWatchdogOn] = useState<boolean>(true);
+  // Wait for the saved preference before arming the first watchdog tick.
+  const [watchdogOn, setWatchdogOn] = useState<boolean>(false);
   const [isTogglingWatchdog, setIsTogglingWatchdog] = useState<boolean>(false);
   const [autoHostlistOn, setAutoHostlistOn] = useState<boolean>(true);
   const [isTogglingAutoHostlist, setIsTogglingAutoHostlist] = useState<boolean>(false);
@@ -168,6 +215,7 @@ const AppContent: React.FC = () => {
   const [updateDialogOpen, setUpdateDialogOpen] = useState<boolean>(false);
   const [updatePhase, setUpdatePhase] = useState<UpdatePhase>("confirm");
   const [updateProgress, setUpdateProgress] = useState<UpdateProgress | null>(null);
+  const updateAttempt = useRef<'idle' | 'download' | 'cancelled' | 'install'>('idle');
   const [updateError, setUpdateError] = useState<string | null>(null);
   // Tracks the last version we already toasted about, so the 6h schedule
   // does not re-notify for the same release.
@@ -199,22 +247,55 @@ const AppContent: React.FC = () => {
     }
   }, [status.state]);
 
-  const handleToggleAutostart = useCallback(async () => {
-    setIsTogglingAutostart(true);
+  const readAutostart = useCallback(async () => {
     try {
-      const nextState = !isAutostart;
-      const res = await invoke<boolean>("set_autostart_status", { enable: nextState });
-      setIsAutostart(res);
-      setSuccessAlert(
-        res ? t.header.autostartSuccessEnabled : t.header.autostartSuccessDisabled
-      );
-    } catch (err: any) {
-      console.error("Failed to toggle autostart:", err);
-      setErrorAlert(formatErrorMessage(err));
+      setAutostart(await invoke<AutostartStatus>('get_autostart_status'));
+      return true;
+    } catch {
+      setAutostart(null);
+      return false;
     } finally {
       setIsTogglingAutostart(false);
     }
-  }, [isAutostart, t]);
+  }, []);
+  useEffect(() => { void readAutostart(); }, [readAutostart]);
+
+  const handleRetryAutostart = useCallback(async () => {
+    if (isTogglingAutostart) return;
+    setIsTogglingAutostart(true);
+    setErrorAlert(null);
+    setSuccessAlert(null);
+    if (!await readAutostart()) setErrorAlert(t.header.autostartUnverified);
+  }, [isTogglingAutostart, readAutostart, t]);
+
+  const handleToggleAutostart = useCallback(async () => {
+    if (!autostart || (!autostart.launcher_available && !autostart.enabled)) {
+      return handleRetryAutostart();
+    }
+    if (isTogglingAutostart) return;
+    setIsTogglingAutostart(true);
+    setErrorAlert(null);
+    setSuccessAlert(null);
+    try {
+      const nextState = !autostart.enabled;
+      const res = await invoke<boolean>("set_autostart_status", { enable: nextState });
+      setAutostart({ ...autostart, enabled: res });
+      setSuccessAlert(
+        res ? [t.header.autostartSuccessEnabled, autostart.requires_confirmation && t.header.autostartPrompt].filter(Boolean).join(' ')
+          : t.header.autostartSuccessDisabled
+      );
+    } catch (err: any) {
+      const message = formatErrorMessage(err);
+      if (message === 'AUTOSTART_OTHER_ACCOUNT') setErrorAlert(t.header.autostartOtherAccount);
+      else if (message === 'AUTOSTART_LAUNCHER_MISSING') setErrorAlert(t.header.autostartMissing);
+      else if (message === 'AUTOSTART_SESSION_UNKNOWN' || message === 'AUTOSTART_NOT_VERIFIED') {
+        setErrorAlert(t.header.autostartUnverified);
+      } else setErrorAlert(message);
+      await readAutostart();
+    } finally {
+      setIsTogglingAutostart(false);
+    }
+  }, [autostart, handleRetryAutostart, isTogglingAutostart, readAutostart, t]);
 
   const handleToggleNotifications = useCallback(async () => {
     setIsTogglingNotifications(true);
@@ -286,6 +367,28 @@ const AppContent: React.FC = () => {
     return run;
   }, []);
 
+  // ---- Theme ------------------------------------------------------------
+  // Picking a theme clears a custom accent override so the theme shows
+  // as designed; the accent picker in settings can re-tint it after.
+  const [theme, setThemeState] = useState<ThemeId>(() => readStoredTheme());
+  const accentColorRef = useRef(accentColor);
+  accentColorRef.current = accentColor;
+  const handleThemeChange = useCallback(
+    (id: ThemeId) => {
+      applyTheme(id, true);
+      setThemeState(id);
+      if (accentColorRef.current !== null) {
+        void handleAccentChange(null).catch(() => {});
+      }
+    },
+    [handleAccentChange]
+  );
+  const themeCtx = React.useMemo(
+    () => ({ theme, setTheme: handleThemeChange }),
+    [theme, handleThemeChange]
+  );
+  const uiScale = useUiScale();
+
   // ---- Self-update ----------------------------------------------------
 
   /**
@@ -317,8 +420,8 @@ const AppContent: React.FC = () => {
         }
       } catch (err: any) {
         if (manual) {
-          console.error("Update check failed:", err);
-          setErrorAlert(`${t.update.checkFailed}: ${formatErrorMessage(err)}`);
+          const reason = formatErrorMessage(err);
+          setErrorAlert(reason.startsWith('NETWORK:') ? t.update.networkFailed : `${t.update.checkFailed}: ${reason}`);
         } else {
           // Quiet scheduled failure (GitHub blocked / offline): retry later.
           console.debug("Scheduled update check failed (will retry):", err);
@@ -369,7 +472,12 @@ const AppContent: React.FC = () => {
    * terminates this process, so this function never returns.
    */
   const handleConfirmUpdate = useCallback(async () => {
-    if (!updateInfo) return;
+    if (!updateInfo || updateAttempt.current !== 'idle') return;
+    updateAttempt.current = 'download';
+    const cancelled = () => updateAttempt.current === 'cancelled';
+    const checkCancelled = () => {
+      if (cancelled()) throw new Error('DOWNLOAD_CANCELLED');
+    };
     setUpdateError(null);
     setUpdateProgress(null);
     setUpdatePhase("downloading");
@@ -378,22 +486,16 @@ const AppContent: React.FC = () => {
     let stage: "download" | "install" = "download";
     try {
       unlisten = await listen<UpdateProgress>("update-download-progress", (e) => {
-        setUpdateProgress(e.payload);
+        if (updateAttempt.current === 'download') setUpdateProgress(e.payload);
       });
 
+      checkCancelled();
       await invoke<string>("download_update");
+      checkCancelled();
 
-      // Fresh engine state (no stale React state): stop only if really running.
-      const st = await invoke<SupervisorStatusResponse>("get_supervisor_status");
-      if (st.supervisor.state === "running") {
-        await invoke("stop_supervisor");
-      }
-
-      // Sidecars (e.g. the tgproxy sidecar once its branch is merged) also
-      // execute from inside the installation directory: surface an active one
-      // here with a clear message instead of hitting the backend's fail-closed
-      // refusal mid-flow.
+      // Check install prerequisites before interrupting an active connection.
       const sidecars = await invoke<SidecarStatusView[]>("get_sidecar_statuses");
+      checkCancelled();
       const activeSidecars = sidecars.filter((s) => s.active);
       if (activeSidecars.length > 0) {
         throw new Error(
@@ -401,8 +503,17 @@ const AppContent: React.FC = () => {
         );
       }
 
+      const st = await invoke<SupervisorStatusResponse>("get_supervisor_status", { live: true });
+      checkCancelled();
+      if (isProbeCycleRunning()) throw new Error('ENGINE_RUNNING');
+      updateAttempt.current = 'install';
       stage = "install";
       setUpdatePhase("installing");
+      if (st.supervisor.state === "running") {
+        await invoke("stop_supervisor", { expected: { ...st.supervisor, engine_revision: st.engine_revision } });
+      } else if (st.supervisor.state !== "stopped") {
+        throw new Error('ENGINE_RUNNING');
+      }
       await invoke("install_update");
 
       // Reached only if the backend returned without installing or restarting.
@@ -411,38 +522,42 @@ const AppContent: React.FC = () => {
     } catch (err: any) {
       const raw = formatErrorMessage(err);
       // User-cancelled download: back to the confirmation step, no error.
-      if (/CANCELLED/i.test(raw)) {
+      if (/^DOWNLOAD_CANCELLED\b/.test(raw) || cancelled()) {
         setUpdateProgress(null);
         setUpdateError(null);
         setUpdatePhase("confirm");
         return;
       }
       let msg: string;
-      if (/sha256|checksum/i.test(raw)) {
+      if (/sha256 mismatch|STAGED_TAMPERED|checksum mismatch/i.test(raw)) {
         msg = t.update.hashMismatch;
-      } else if (/ENGINE_RUNNING/.test(raw)) {
+      } else if (/ENGINE_RUNNING|ENGINE_CHANGED/.test(raw)) {
         msg = t.update.engineRunning;
       } else if (/SIDECAR_RUNNING/.test(raw)) {
         const name = raw.split("SIDECAR_RUNNING:")[1]?.trim() || "?";
         msg = t.update.sidecarRunning.replace("{name}", name);
       } else if (/RELEASE_CHANGED/.test(raw)) {
         msg = t.update.releaseChanged;
+      } else if (/NETWORK:/.test(raw)) {
+        msg = t.update.networkFailed;
       } else {
         msg =
           stage === "install"
             ? `${t.update.installFailed}: ${raw}`
             : `${t.update.downloadFailed}: ${raw}`;
       }
-      console.error("Update failed:", err);
       setUpdateError(msg);
       setUpdatePhase("error");
     } finally {
+      updateAttempt.current = 'idle';
       if (unlisten) unlisten();
     }
   }, [updateInfo, t]);
 
   /** Aborts an in-flight update download; the backend cleans up temp files. */
   const handleCancelUpdateDownload = useCallback(async () => {
+    if (updateAttempt.current !== 'download') return;
+    updateAttempt.current = 'cancelled';
     try {
       await invoke("cancel_update_download");
     } catch (err) {
@@ -486,6 +601,7 @@ const AppContent: React.FC = () => {
     let cancelled = false;
     const maybeRefreshHosts = async () => {
       try {
+        if ((await readNetwork()).economy) return;
         await invoke("maybe_refresh_smart_hosts");
       } catch (err) {
         if (!cancelled) console.debug("Smart hosts refresh skipped:", err);
@@ -523,85 +639,170 @@ const AppContent: React.FC = () => {
     }
   }, [t]);
 
+  const lastMetrics = useRef<Partial<Record<Target, number>>>({});
+  const metricsRevision = useRef(0);
+  const refreshPending = useRef<number>();
+  const refreshTimer = useRef<number>();
+  const scheduleMetrics = useRef<() => void>();
   const handleRefreshProbes = useCallback(async () => {
+    const revision = metricsRevision.current;
+    if (refreshPending.current === revision || isProbeCycleRunning()) return;
+    window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = undefined;
+    refreshPending.current = revision;
     setIsRefreshingProbes(true);
     try {
       const updated = await invoke<DiagnosticsReport>("refresh_probes");
-      if (updated) setDiagnostics(updated);
+      if (updated && revision === metricsRevision.current && !isProbeCycleRunning()) {
+        const now = performance.now();
+        for (const id of targets) lastMetrics.current[id] = now;
+        setDiagnostics(updated);
+      }
     } catch (e) {
-      console.error("Failed to refresh probes:", e);
+      if (formatErrorMessage(e) !== 'ENGINE_CHANGED') console.error("Failed to refresh probes:", e);
     } finally {
-      setIsRefreshingProbes(false);
+      if (refreshPending.current === revision) {
+        refreshPending.current = undefined;
+        setIsRefreshingProbes(false);
+        scheduleMetrics.current?.();
+      }
     }
   }, []);
 
-  // Buffer ref to throttle log updates and prevent high-frequency re-renders
-  const pendingLogsRef = useRef<LogEntry[]>([]);
-
-  // Re-entrancy guard for engine start/stop: the backend start is slow
-  // (svc attach up to ~10s) and the heartbeat must not re-enable the
-  // buttons mid-flight (see heartbeat merge below). A ref (not state)
-  // because handleStart's closure would read stale state.
-  const engineTransitionRef = useRef(false);
-
-  // Monotonic client-side ids for stable React keys (backend entries have none).
-  const logSeqRef = useRef(0);
-  const assignLogIds = useCallback((entries: LogEntry[]): LogEntry[] => {
-    return entries.map((e) =>
-      e.id != null ? e : { ...e, id: logSeqRef.current++ }
-    );
+  const invalidateMetrics = useCallback(() => {
+    metricsRevision.current++;
+    window.clearTimeout(refreshTimer.current);
+    refreshTimer.current = undefined;
+    refreshPending.current = undefined;
+    setIsRefreshingProbes(false);
+    lastMetrics.current = {};
+    setDiagnostics(null);
   }, []);
 
-  // Flush pending log items to state every 200ms
-  useEffect(() => {
-    const timer = setInterval(() => {
-      if (pendingLogsRef.current.length > 0) {
-        const chunk = pendingLogsRef.current;
-        pendingLogsRef.current = [];
-        const withIds = assignLogIds(chunk);
-        setLogs((prev) => {
-          const next = [...prev, ...withIds];
-          if (next.length > 1000) {
-            return next.slice(next.length - 1000);
-          }
-          return next;
-        });
-      }
-    }, 200);
+  useEffect(() => { invalidateMetrics(); }, [network?.id, invalidateMetrics]);
 
-    return () => clearInterval(timer);
-  }, [assignLogIds]);
+  // Treat a fast stop/start pair as one change. If nobody is displaying
+  // measurements, let the next visible panel request just its own services.
+  const scheduleRefresh = useCallback(() => {
+    invalidateMetrics();
+    if (document.hidden || isProbeCycleRunning() || networkSnapshot()?.economy) return;
+    refreshTimer.current = window.setTimeout(() => {
+      refreshTimer.current = undefined;
+      if (!document.hidden && scheduleMetrics.current && !networkSnapshot()?.economy) void handleRefreshProbes();
+    }, 1000);
+  }, [handleRefreshProbes, invalidateMetrics]);
+  useEffect(() => () => window.clearTimeout(refreshTimer.current), []);
+
+  const showLogs = activeTab === 'diagnostics' || activeTab === 'telegram' ||
+    (activeTab === 'dashboard' && expertMode && !expertLayout.hidden.includes('logs'));
+  const { logStore, handleRefreshLogs, isRefreshingLogs, handleClearLogs, addWarning } = useEngineLogs(showLogs, setErrorAlert);
+
+  // A slow attach must not let a heartbeat re-enable the controls mid-command.
+  const engineTransitionRef = useRef(false);
+
+  // Only the dashboard and diagnostics consume periodic light measurements.
+  // Manual deep checks and the watchdog have independent schedules.
+  const visibleTargets = activeTab === 'diagnostics' ? (expertMode ? targets : defaultTargets)
+    : activeTab !== 'dashboard' ? null
+    : !expertMode ? defaultTargets
+    : expertLayout.hidden.includes('services') ? null : expertLayout.services;
+  const changingEngine = status.state === 'starting' || status.state === 'stopping';
+  useEffect(() => {
+    if (!visibleTargets?.length || changingEngine || !network) return;
+    let disposed = false;
+    let pending = false;
+    let timer: number | undefined;
+    const nextCheck = (id: Target) => (lastMetrics.current[id] ?? -Infinity) + (network?.economy ? 300_000 : 30_000);
+    const schedule = () => {
+      window.clearTimeout(timer);
+      if (disposed || pending || document.hidden || isProbeCycleRunning() ||
+        refreshPending.current !== undefined || refreshTimer.current !== undefined) return;
+      const wait = Math.max(0, Math.min(...visibleTargets.map(nextCheck)) - performance.now());
+      timer = window.setTimeout(async () => {
+        if (disposed || document.hidden) return;
+        const now = performance.now();
+        const due = visibleTargets.filter(id => nextCheck(id) <= now);
+        if (!due.length) return schedule();
+        if (isProbeCycleRunning() || refreshPending.current !== undefined || refreshTimer.current !== undefined) return;
+        pending = true;
+        const revision = metricsRevision.current;
+        try {
+          const report = await invoke<DiagnosticsReport>('get_probe_metrics', { targets: due });
+          if (!disposed && revision === metricsRevision.current && !isProbeCycleRunning()) {
+            const received = performance.now();
+            for (const id of due) lastMetrics.current[id] = received;
+            setDiagnostics(report);
+          }
+        } catch (error) {
+          if (formatErrorMessage(error) === 'ENGINE_CHANGED' || revision !== metricsRevision.current) return;
+          console.error('Failed to refresh service metrics:', error);
+          if (!disposed) for (const id of due) lastMetrics.current[id] = performance.now();
+        } finally {
+          pending = false;
+          schedule();
+        }
+      }, wait);
+    };
+    scheduleMetrics.current = schedule;
+    const unsubscribe = onProbeCycleEnd(schedule);
+    schedule();
+    document.addEventListener('visibilitychange', schedule);
+    return () => {
+      disposed = true;
+      unsubscribe();
+      scheduleMetrics.current = undefined;
+      window.clearTimeout(timer);
+      document.removeEventListener('visibilitychange', schedule);
+    };
+  }, [visibleTargets, changingEngine, network?.economy, network?.id, network != null]);
 
   // Initial data loading and event subscriptions
   useEffect(() => {
-    // 1. Initial full status query
-    invoke<SystemStatusResponse>("get_system_status")
-      .then((res) => {
-        setIsElevated(res.is_elevated);
-        setAdminGateApplicable(res.admin_gate_applicable);
-        setStatus(res.supervisor);
-        setConflicts(res.conflicts || []);
-        if (res.diagnostics) {
-          setDiagnostics(res.diagnostics);
-        }
-        setIsAutostart(res.autostart_enabled);
-      })
-      .catch((err) => {
-        console.error("Failed to query initial system status:", err);
-      });
-
-    // Also query probes immediately
-    invoke<DiagnosticsReport>("get_probe_metrics")
-      .then((diag) => {
-        if (diag) setDiagnostics(diag);
-      })
-      .catch((err) => console.error("Failed to fetch initial probes:", err));
+    let disposed = false;
+    // Avoid dispatching a shell update at all when only the clocks or the
+    // backend log count changed. Commands and events invalidate this snapshot
+    // even when the next heartbeat returns to the same state as the last one.
+    let applied: { revision: number; status: EngineViewStatus; fresh: boolean } | undefined;
+    let privileges: { is_elevated: boolean; admin_gate_applicable: boolean } | undefined;
+    const acceptPrivileges = ({ is_elevated, admin_gate_applicable }: NonNullable<typeof privileges>) => {
+      if (privileges?.is_elevated !== is_elevated) setIsElevated(is_elevated);
+      if (privileges?.admin_gate_applicable !== admin_gate_applicable) setAdminGateApplicable(admin_gate_applicable);
+      privileges = { is_elevated, admin_gate_applicable };
+    };
+    const acceptStatus = (next: SupervisorStatus, fresh: boolean) => {
+      const { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode } = next;
+      uptime.publish(state === 'running' ? next.uptime_secs : 0);
+      const prev = applied?.revision === statusRevision.current ? applied.status : undefined;
+      if (!prev || applied?.fresh !== fresh) {
+        setEngineConfirmed(fresh);
+        if (applied) applied.fresh = fresh;
+      }
+      // A service reconnect can reveal a new process without a state event.
+      if (prev && (prev.pid !== pid || prev.state !== state || prev.active_strategy !== active_strategy ||
+        !!prev.active_custom_args !== !!active_custom_args)) {
+        if (state === 'starting' || state === 'stopping') invalidateMetrics();
+        else scheduleRefresh();
+      }
+      if (prev && prev.state === state && prev.pid === pid && prev.active_strategy === active_strategy &&
+        prev.active_custom_args === active_custom_args && prev.last_engine_error === last_engine_error &&
+        prev.split_tunnel_applied_mode === split_tunnel_applied_mode) return;
+      const status = { state, pid, active_strategy, active_custom_args, last_engine_error, split_tunnel_applied_mode };
+      applied = { revision: statusRevision.current, status, fresh };
+      setStatus(status);
+    };
+    // The 1.6.0 service still sends the old voice API result under the same
+    // wire key. Let the GUI's visible_report supply a consistent set instead.
+    const unlistenProbesPromise = listen<DiagnosticsReport>("probe-update", (event) => {
+      if (disposed || isProbeCycleRunning() || refreshTimer.current !== undefined ||
+        engineTransitionRef.current || event.payload.discord_voice?.target !== 'Discord CDN') return;
+      setDiagnostics(event.payload);
+    });
 
     // Load saved settings once and reuse the promise (Split-Tunneling / Game Mode)
     const settingsPromise = invoke<AppSettings>("get_app_settings");
     settingsPromise
       .then((cfg) => {
-        if (cfg) {
+        if (!disposed && cfg) {
           setSplitTunnelMode(cfg.split_tunnel_mode);
           const notifEnabled = cfg.notifications_enabled ?? true;
           setNotificationsOn(notifEnabled);
@@ -609,7 +810,7 @@ const AppContent: React.FC = () => {
           setWatchdogOn(cfg.watchdog_enabled ?? true);
           setWatchdogInterval(cfg.watchdog_interval_minutes ?? 15);
           setAutoHostlistOn(cfg.auto_hostlist_enabled ?? true);
-setEngineDebug(cfg.engine_debug ?? false);
+          setEngineDebug(cfg.engine_debug ?? false);
           setMonkeyDriverOn(cfg.monkey_driver ?? false);
           setQuicToTcpOn(cfg.quic_to_tcp ?? false);
           const accent = cfg.accent_color ?? null;
@@ -649,6 +850,7 @@ setEngineDebug(cfg.engine_debug ?? false);
     // 2. Discover strategies
     invoke<LuaStrategy[]>("list_strategies")
       .then((strats) => {
+        if (disposed) return;
         setStrategies(strats);
         if (strats.length > 0) {
           settingsPromise
@@ -677,75 +879,83 @@ setEngineDebug(cfg.engine_debug ?? false);
         console.error("Failed to discover Lua strategies:", err);
       });
 
-    // 3. Initial logs query
-    invoke<LogEntry[]>("get_logs")
-      .then((initialLogs) => {
-        setLogs(assignLogIds(initialLogs));
-      })
-      .catch((err) => console.error("Failed to fetch initial logs:", err));
-
-    // 4. Listen for micro-batched logs from Rust supervisor and buffer them
-    const unlistenLogsPromise = listen<LogEntry[]>("log-batch", (event) => {
-      pendingLogsRef.current.push(...event.payload);
-    });
-
-    // 5. Listen for supervisor state transitions
-    const unlistenStatePromise = listen<string>("state-changed", (event) => {
-      setStatus((prev) => ({
-        ...prev,
-        state: event.payload as any,
-      }));
-    });
-
-    // 6. Listen for real-time probe diagnostics updates
-    const unlistenProbesPromise = listen<DiagnosticsReport>("probe-update", (event) => {
-      setDiagnostics(event.payload);
-    });
-
-    // 7. Listen for logs-cleared event
-    const unlistenClearPromise = listen<void>("logs-cleared", () => {
-      pendingLogsRef.current = [];
-      setLogs([]);
+    // 3. Listen for supervisor state transitions
+    const unlistenStatePromise = listen<SupervisorState>("state-changed", (event) => {
+      if (disposed) return;
+      statusRevision.current++;
+      setEngineConfirmed(false);
+      if (event.payload !== 'running') uptime.publish(0);
+      setStatus(prev => prev.state === event.payload ? prev : { ...prev, state: event.payload });
+      if (event.payload === 'starting' || event.payload === 'stopping') invalidateMetrics();
+      else scheduleRefresh();
     });
 
     // Lightweight heartbeat: supervisor state + elevation only (no process snapshot).
     // Conflict scanning is expensive (full process enumeration) — poll it rarely.
-    const heartbeat = setInterval(() => {
+    let polling = false;
+    const pollStatus = () => {
+      if (document.hidden || polling || disposed || engineTransitionRef.current) return;
+      polling = true;
+      const revision = statusRevision.current;
       invoke<SupervisorStatusResponse>("get_supervisor_status")
         .then((res) => {
-          setIsElevated(res.is_elevated);
-          setAdminGateApplicable(res.admin_gate_applicable);
-          setStatus((prev) => {
-            // Never let a slow poll clobber an in-flight start: while svc
-            // attach is underway the backend still reports "stopped", which
-            // would re-enable the start buttons mid-start. (Stopping has no
-            // such slow window, so only "starting" is guarded.)
-            if (prev.state === "starting" && res.supervisor.state === "stopped") {
-              return prev;
-            }
-            return res.supervisor;
-          });
+          if (disposed || document.hidden || revision !== statusRevision.current) return;
+          acceptPrivileges(res);
+          acceptStatus(res.supervisor, res.supervisor_fresh);
         })
-        .catch(() => {});
-    }, 2500);
-
-    const conflictsTimer = setInterval(() => {
+        .catch(() => {
+          if (disposed || revision !== statusRevision.current || !applied?.fresh) return;
+          applied.fresh = false;
+          setEngineConfirmed(false);
+        })
+        .finally(() => { polling = false; });
+    };
+    let scanning = false;
+    let lastScan = -Infinity;
+    const scanConflicts = () => {
+      if (document.hidden || scanning || disposed) return;
+      scanning = true;
+      const revision = ++conflictRevision.current;
+      lastScan = performance.now();
       invoke<ConflictItem[]>("scan_conflicts")
         .then((res) => {
-          setConflicts(res || []);
+          if (disposed || revision !== conflictRevision.current) return;
+          setConflicts(prev => prev.length === res.length && prev.every((item, i) =>
+            item.name === res[i].name && item.pid === res[i].pid &&
+            item.kind === res[i].kind && item.description === res[i].description) ? prev : res);
         })
-        .catch(() => {});
-    }, 60000);
+        .catch(() => {})
+        .finally(() => { scanning = false; });
+    };
+    let heartbeat: number | undefined;
+    let conflictsTimer: number | undefined;
+    const scheduleForeground = () => {
+      window.clearInterval(heartbeat);
+      window.clearInterval(conflictsTimer);
+      if (document.hidden || disposed) return;
+      heartbeat = window.setInterval(pollStatus, 2500);
+      conflictsTimer = window.setInterval(scanConflicts, 60000);
+    };
+    const onVisibility = () => {
+      scheduleForeground();
+      if (document.hidden) return;
+      pollStatus();
+      if (performance.now() - lastScan >= 60000) scanConflicts();
+    };
+    // Use the same fast path on first paint and resume. The dashboard already
+    // requests fresh metrics and doesn't use the binary discovery snapshot.
+    onVisibility();
+    document.addEventListener("visibilitychange", onVisibility);
 
     return () => {
+      disposed = true;
+      document.removeEventListener("visibilitychange", onVisibility);
       clearInterval(heartbeat);
       clearInterval(conflictsTimer);
-      unlistenLogsPromise.then((unlisten) => unlisten());
       unlistenStatePromise.then((unlisten) => unlisten());
       unlistenProbesPromise.then((unlisten) => unlisten());
-      unlistenClearPromise.then((unlisten) => unlisten());
     };
-  }, [assignLogIds]);
+  }, [invalidateMetrics, scheduleRefresh, uptime]);
 
   // Auto-dismiss alerts after timeout
   useEffect(() => {
@@ -765,6 +975,9 @@ setEngineDebug(cfg.engine_debug ?? false);
   const handleStart = useCallback(async (customArgs?: string[]) => {
     if (engineTransitionRef.current) return;
     engineTransitionRef.current = true;
+    statusRevision.current++;
+    setEngineConfirmed(false);
+    uptime.publish(0);
     setErrorAlert(null);
     setSuccessAlert(null);
     setStatus((prev) => ({ ...prev, state: "starting" }));
@@ -779,9 +992,7 @@ setEngineDebug(cfg.engine_debug ?? false);
         t.notify.engineStartedTitle,
         stratName ? `${t.notify.engineStartedBody}: ${stratName}` : t.notify.engineStartedBody
       );
-      setTimeout(() => {
-        handleRefreshProbes();
-      }, 1000);
+      scheduleRefresh();
     } catch (err: any) {
       console.error("Failed to start bypass:", err);
       const msg = formatErrorMessage(err);
@@ -794,20 +1005,25 @@ setEngineDebug(cfg.engine_debug ?? false);
     } finally {
       engineTransitionRef.current = false;
     }
-  }, [selectedStrategyId, handleRefreshProbes, strategies, t]);
+  }, [selectedStrategyId, scheduleRefresh, strategies, t, uptime]);
 
-  const handleStartStrategy = useCallback(async (strategyId: string, opts?: { silent?: boolean }) => {
+  const handleStartStrategy = useCallback(async (strategyId: string, opts?: { silent?: boolean; expected?: EngineSnapshot }) => {
     if (engineTransitionRef.current) return;
     engineTransitionRef.current = true;
-    setSelectedStrategyId(strategyId);
+    statusRevision.current++;
+    setEngineConfirmed(false);
+    if (!opts?.expected) uptime.publish(0);
+    if (!opts?.expected) setSelectedStrategyId(strategyId);
     setErrorAlert(null);
     setSuccessAlert(null);
-    setStatus((prev) => ({ ...prev, state: "starting" }));
+    if (!opts?.expected) setStatus((prev) => ({ ...prev, state: "starting" }));
     try {
       await invoke("start_supervisor", {
         strategyId: strategyId,
         customArgs: null,
+        expected: opts?.expected,
       });
+      if (opts?.expected) setSelectedStrategyId(strategyId);
       const stratName = strategies.find((s) => s.id === strategyId)?.name || strategyId;
       // The watchdog speaks for itself with its own toast after
       // verifying the switch: a second engine-started toast from the
@@ -818,10 +1034,9 @@ setEngineDebug(cfg.engine_debug ?? false);
           `${t.notify.engineStartedBody}: ${stratName}`
         );
       }
-      setTimeout(() => {
-        handleRefreshProbes();
-      }, 1000);
+      scheduleRefresh();
     } catch (err: any) {
+      if (opts?.expected && formatErrorMessage(err) === 'ENGINE_CHANGED') return;
       console.error("Failed to start strategy:", err);
       const msg = formatErrorMessage(err);
       setErrorAlert(msg);
@@ -829,11 +1044,11 @@ setEngineDebug(cfg.engine_debug ?? false);
       if (msg.includes("ADMIN_REQUIRED")) {
         setShowAdminGate(true);
       }
-      setStatus((prev) => ({ ...prev, state: "stopped" }));
+      if (!opts?.expected) setStatus((prev) => ({ ...prev, state: "stopped" }));
     } finally {
       engineTransitionRef.current = false;
     }
-  }, [handleRefreshProbes, strategies, t]);
+  }, [scheduleRefresh, strategies, t, uptime]);
 
   // The palette's own auto-tune instance — the same cycle the
   // dashboard and diagnostics buttons run, with pre-check errors
@@ -847,6 +1062,7 @@ setEngineDebug(cfg.engine_debug ?? false);
   // closures would re-render it and re-subscribe its Esc listener
   // on every App render).
   const handleClosePalette = useCallback(() => setPaletteOpen(false), []);
+  const handleOpenPalette = useCallback(() => setPaletteOpen(true), []);
   const handleStartFromPalette = useCallback(() => handleStart(), [handleStart]);
   const handleToggleExpertFromPalette = useCallback(
     () => handleExpertModeChange(!expertMode),
@@ -856,26 +1072,26 @@ setEngineDebug(cfg.engine_debug ?? false);
   // Strategy watchdog: background light checks + auto-escalation on
   // confirmed degradation. Hook only, no UI of its own.
   useWatchdog({
-    enabled: watchdogOn,
+    enabled: watchdogOn && network != null && !network.economy,
     intervalMinutes: watchdogInterval,
-    engineState: status.state,
-    activeStrategyId: status.active_strategy,
     strategies,
     onApplyStrategy: handleStartStrategy,
+    networkId: network?.id ?? null,
   });
 
   const handleStop = useCallback(async () => {
     if (engineTransitionRef.current) return;
     engineTransitionRef.current = true;
+    statusRevision.current++;
+    setEngineConfirmed(false);
+    uptime.publish(0);
     setErrorAlert(null);
     setSuccessAlert(null);
     setStatus((prev) => ({ ...prev, state: "stopping" }));
     try {
       await invoke("stop_supervisor");
       notifyUser(t.notify.engineStoppedTitle, t.notify.engineStoppedBody);
-      setTimeout(() => {
-        handleRefreshProbes();
-      }, 1000);
+      scheduleRefresh();
     } catch (err: any) {
       console.error("Failed to stop bypass:", err);
       setErrorAlert(formatErrorMessage(err));
@@ -883,7 +1099,7 @@ setEngineDebug(cfg.engine_debug ?? false);
     } finally {
       engineTransitionRef.current = false;
     }
-  }, [handleRefreshProbes, t]);
+  }, [scheduleRefresh, t, uptime]);
 
   // Auto-hostlist toggle: the setting shapes the engine's argument
   // list, so it only takes effect at engine start. When the engine
@@ -1011,37 +1227,6 @@ setEngineDebug(cfg.engine_debug ?? false);
     }
   }, [quicToTcpOn, strategies, status.state, status.active_strategy, status.active_custom_args, handleStop, handleStartStrategy]);
 
-  const [isRefreshingLogs, setIsRefreshingLogs] = useState(false);
-
-  // Manual log refresh (user-initiated): the live `log-batch` event stream is the
-  // single continuous source — no competing poller (that caused lost/duplicated lines).
-  const handleRefreshLogs = useCallback(async () => {
-    setIsRefreshingLogs(true);
-    try {
-      const refreshed = await invoke<LogEntry[]>("get_logs");
-      if (refreshed) {
-        // Buffered entries are a subset of the ring buffer: drop them to avoid dupes.
-        pendingLogsRef.current = [];
-        setLogs(assignLogIds(refreshed));
-      }
-    } catch (err: any) {
-      console.error("Failed to refresh logs:", err);
-      setErrorAlert(formatErrorMessage(err));
-    } finally {
-      setIsRefreshingLogs(false);
-    }
-  }, [assignLogIds]);
-
-  const handleClearLogs = useCallback(async () => {
-    try {
-      await invoke("clear_logs");
-      pendingLogsRef.current = [];
-      setLogs([]);
-    } catch (err: any) {
-      console.error("Failed to clear logs:", err);
-    }
-  }, []);
-
   const handleRelaunchElevated = useCallback(async () => {
     try {
       await invoke("relaunch_elevated");
@@ -1056,14 +1241,8 @@ setEngineDebug(cfg.engine_debug ?? false);
     try {
       const count = await invoke<number>("kill_stray_processes");
       if (count > 0) {
-        const entry: LogEntry = {
-          id: logSeqRef.current++,
-          timestamp: Math.floor(Date.now() / 1000),
-          level: "warn",
-          message: `Terminated ${count} orphaned winws2.exe process(es)`,
-        };
         setSuccessAlert(`${t.alerts.strayTerminated} ${count}`);
-        setLogs((prev) => [...prev, entry]);
+        addWarning(`Terminated ${count} orphaned winws2.exe process(es)`);
       }
     } catch (err: any) {
       console.error("Failed to kill stray processes:", err);
@@ -1071,7 +1250,7 @@ setEngineDebug(cfg.engine_debug ?? false);
     } finally {
       setIsStrayCleaning(false);
     }
-  }, [t.alerts.strayTerminated]);
+  }, [t.alerts.strayTerminated, addWarning]);
 
   const handleResolveConflicts = useCallback(async () => {
     setIsResolvingConflicts(true);
@@ -1079,8 +1258,9 @@ setEngineDebug(cfg.engine_debug ?? false);
     try {
       const resolved = await invoke<number>("resolve_conflicts");
       setSuccessAlert(`${t.alerts.conflictsResolved} ${resolved}. ${t.conflicts.successMessage}`);
+      const revision = ++conflictRevision.current;
       const refreshed = await invoke<ConflictItem[]>("scan_conflicts");
-      setConflicts(refreshed);
+      if (revision === conflictRevision.current) setConflicts(refreshed);
     } catch (err: any) {
       console.error("Failed to resolve conflicts:", err);
       setErrorAlert(formatErrorMessage(err));
@@ -1121,9 +1301,12 @@ setEngineDebug(cfg.engine_debug ?? false);
   }, [selectedStrategyId, t.alerts.configDeleted]);
 
   return (
+    <ThemeContext.Provider value={themeCtx}>
+    <UptimeContext.Provider value={uptime}>
     <div
       data-engine={status.state === "running" ? "on" : "off"}
-      className="app-bg flex h-screen w-screen overflow-hidden font-sans text-ink select-none gap-3 p-3"
+      style={uiScaleStyle(uiScale)}
+      className="app-bg flex h-screen w-screen overflow-hidden font-sans text-ink select-none"
     >
       {/* Sidebar Navigation — floating frosted panel */}
       <Sidebar
@@ -1137,32 +1320,34 @@ setEngineDebug(cfg.engine_debug ?? false);
       />
 
       {/* Main Content Area — floating panel */}
-      <div className="panel-float glass-bar flex-1 flex flex-col min-w-0 h-full overflow-hidden">
+      <div className="flex-1 flex flex-col min-w-0 h-full overflow-hidden">
         {/* Top Header Bar */}
         <div className="relative z-50">
           <TopBar
             activeTab={activeTab}
             isElevated={isElevated}
             onRelaunchElevated={handleRelaunchElevated}
-            isAutostart={isAutostart}
-            onToggleAutostart={handleToggleAutostart}
+            autostart={autostart}
+            onToggleAutostart={autostart?.launcher_available ? handleToggleAutostart : handleRetryAutostart}
             isTogglingAutostart={isTogglingAutostart}
             onKillStray={handleKillStray}
             isStrayCleaning={isStrayCleaning}
             onNavigateTab={setActiveTab}
-            onOpenPalette={() => setPaletteOpen(true)}
+            onOpenPalette={handleOpenPalette}
           />
         </div>
 
         {/* Scrollable View Area — crossfade/slide between tabs */}
-        <AnimatePresence mode="wait">
+        <EngineLogContext.Provider value={logStore}>
+        <AnimatePresence mode="wait" custom={tabDir}>
         <motion.main
           key={activeTab}
-          initial={{ opacity: 0, y: 14 }}
-          animate={{ opacity: 1, y: 0 }}
-          exit={{ opacity: 0, y: -8, transition: { duration: 0.13, ease: "easeIn" } }}
-          transition={{ duration: 0.3, ease: [0.22, 1, 0.36, 1] }}
-          className="relative z-10 flex-1 overflow-y-auto px-6 py-5 space-y-4"
+          custom={tabDir}
+          variants={pageVariants}
+          initial="enter"
+          animate="center"
+          exit="exit"
+          className="app-view relative z-10 flex-1 overflow-y-auto space-y-4"
         >
           <ErrorBoundary key={activeTab} label={activeTab}>
           {/* Conflicting Software Warning Banner */}
@@ -1187,48 +1372,16 @@ setEngineDebug(cfg.engine_debug ?? false);
               />
             )}
 
-          {/* Error Alert Banner */}
-          {errorAlert && (
-            <div className="flex items-start justify-between rounded-panel border border-rose-500/30 bg-rose-500/10 p-4 text-rose-300 backdrop-blur-md">
-              <div className="flex items-start gap-2.5">
-                <AlertCircle className="h-5 w-5 shrink-0 text-rose-400 mt-0.5" />
-                <div className="text-xs">
-                  <div className="font-semibold text-rose-200">{t.alerts.faultTitle}</div>
-                  <div className="mt-0.5 leading-relaxed">{errorAlert}</div>
-                </div>
-              </div>
-              <button
-                onClick={() => setErrorAlert(null)}
-                className="text-rose-400 hover:text-rose-200 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          {/* Success Alert Banner */}
-          {successAlert && (
-            <div className="flex items-start justify-between rounded-panel border border-emerald-500/30 bg-emerald-500/10 p-3.5 text-emerald-300 backdrop-blur-md">
-              <div className="flex items-center gap-2.5 text-xs">
-                <CheckCircle2 className="h-4 w-4 shrink-0 text-emerald-400" />
-                <span className="font-medium">{successAlert}</span>
-              </div>
-              <button
-                onClick={() => setSuccessAlert(null)}
-                className="text-emerald-400 hover:text-emerald-200 transition-colors cursor-pointer"
-              >
-                <X className="h-4 w-4" />
-              </button>
-            </div>
-          )}
-
-          {/* Active View Router — redesign stage 1: five shell tabs, the
-              legacy screens stacked inside the composite ones. */}
+          <React.Suspense fallback={<div role="status" className="p-6 text-center text-ink3">…</div>}>
+          <ExpertJump.Provider value={expertJump}>
+          <FeedbackEngine.Provider value={engineConfirmed ? status : null}>
           {activeTab === "dashboard" && (
             <DashboardView
-              expertMode={expertMode}
+              expertLayout={expertMode ? expertLayout : undefined}
+              onLayoutChange={setExpertLayout}
               status={status}
               diagnostics={diagnostics}
+              history={history}
               strategies={strategies}
               selectedStrategyId={selectedStrategyId}
               splitTunnelMode={splitTunnelMode}
@@ -1271,13 +1424,14 @@ setEngineDebug(cfg.engine_debug ?? false);
 
           {activeTab === "diagnostics" && (
             <DiagnosticsLogsView
+              recovery={recovery}
+              onDismissRecovery={dismissRecovery}
               expertMode={expertMode}
               diagnostics={diagnostics}
               onRefreshProbes={handleRefreshProbes}
               isRefreshingProbes={isRefreshingProbes}
               onSelectAndStartStrategy={handleStartStrategy}
               onNavigateTab={setActiveTab}
-              logs={logs}
               onClearLogs={handleClearLogs}
               onRefreshLogs={handleRefreshLogs}
               isRefreshingLogs={isRefreshingLogs}
@@ -1289,10 +1443,11 @@ setEngineDebug(cfg.engine_debug ?? false);
           {activeTab === "dns" && (
             <DnsView
               expertMode={expertMode}
-              logs={logs}
               onExpertModeChange={handleExpertModeChange}
             />
           )}
+
+          {activeTab === "telegram" && <TelegramView onRefreshLogs={handleRefreshLogs} />}
 
           {activeTab === "settings" && (
             <SettingsView
@@ -1304,7 +1459,7 @@ setEngineDebug(cfg.engine_debug ?? false);
                 status.state === "running" || status.state === "starting"
               }
               onRelaunchElevated={handleRelaunchElevated}
-              isAutostart={isAutostart}
+              autostart={autostart}
               onToggleAutostart={handleToggleAutostart}
               isTogglingAutostart={isTogglingAutostart}
               onKillStray={handleKillStray}
@@ -1346,44 +1501,125 @@ engineDebug={engineDebug}
               updateInfo={updateInfo}
             />
           )}
+          </FeedbackEngine.Provider>
+          </ExpertJump.Provider>
+          </React.Suspense>
           </ErrorBoundary>
         </motion.main>
+        </AnimatePresence>
+        </EngineLogContext.Provider>
+      </div>
+
+      {/* Toasts: errors and confirmations float bottom-right instead of
+          pushing the page content down. Same state, same timeouts. */}
+      <div className="pointer-events-none fixed bottom-5 right-5 z-[150] flex flex-col items-end gap-2.5">
+        <AnimatePresence initial={false}>
+          {errorAlert && (
+            <motion.div
+              key="err"
+              layout
+              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, transition: { duration: 0.18 } }}
+              transition={{ type: "spring", stiffness: 420, damping: 32 }}
+              className="t-toast !border-rose-500/30"
+              role="alert"
+            >
+              <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-rose-500/15 text-rose-300">
+                <AlertCircle className="h-4 w-4" />
+              </span>
+              <div className="min-w-0 flex-1 text-xs">
+                <div className="font-semibold text-ink">{t.alerts.faultTitle}</div>
+                <div className="mt-0.5 leading-relaxed text-ink3 break-words select-text">{errorAlert}</div>
+              </div>
+              <button
+                onClick={() => setErrorAlert(null)}
+                className="shrink-0 rounded-md p-1 text-ink4 hover:text-ink hover:bg-white/5 transition-colors cursor-pointer"
+                aria-label={t.theme.dismiss}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </motion.div>
+          )}
+          {successAlert && (
+            <motion.div
+              key="ok"
+              layout
+              initial={{ opacity: 0, y: 16, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, transition: { duration: 0.18 } }}
+              transition={{ type: "spring", stiffness: 420, damping: 32 }}
+              className="t-toast !border-emerald-500/25"
+              role="status"
+            >
+              <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-emerald-500/15 text-emerald-300">
+                <CheckCircle2 className="h-4 w-4" />
+              </span>
+              <div className="min-w-0 flex-1 self-center text-xs font-medium leading-relaxed text-ink2">
+                {successAlert}
+              </div>
+              <button
+                onClick={() => setSuccessAlert(null)}
+                className="shrink-0 rounded-md p-1 text-ink4 hover:text-ink hover:bg-white/5 transition-colors cursor-pointer"
+                aria-label={t.theme.dismiss}
+              >
+                <X className="h-3.5 w-3.5" />
+              </button>
+            </motion.div>
+          )}
         </AnimatePresence>
       </div>
 
       {/* Admin gate: shown when the app runs without Administrator privileges */}
+      <AnimatePresence>
       {showAdminGate && (
-        <div className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm">
-          <div className="w-full max-w-md rounded-2xl border border-amber-500/30 bg-card p-6 shadow-2xl">
-            <div className="flex items-center gap-3">
-              <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-amber-500/30 bg-amber-500/10">
-                <ShieldAlert className="h-5 w-5 text-amber-400" />
+        <motion.div
+          initial={{ opacity: 0 }}
+          animate={{ opacity: 1 }}
+          exit={{ opacity: 0 }}
+          className="fixed inset-0 z-[200] flex items-center justify-center bg-black/70 p-4 backdrop-blur-md"
+        >
+          <motion.div
+            initial={{ opacity: 0, y: 16, scale: 0.96 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: 8, scale: 0.98 }}
+            transition={{ type: "spring", stiffness: 380, damping: 30 }}
+            className="relative w-full max-w-md overflow-hidden rounded-[22px] border border-linestrong bg-raise p-7 shadow-pop"
+          >
+            <span
+              aria-hidden
+              className="pointer-events-none absolute -top-24 left-1/2 h-48 w-72 -translate-x-1/2 rounded-full blur-3xl"
+              style={{ background: "rgba(251,191,36,0.16)" }}
+            />
+            <div className="relative flex flex-col items-center text-center">
+              <div className="flex h-14 w-14 items-center justify-center rounded-full border border-amber-400/30 bg-amber-400/10">
+                <ShieldAlert className="h-6 w-6 text-amber-300" />
               </div>
-              <h2 className="text-base font-bold text-white">{t.adminGate.title}</h2>
+              <h2 className="mt-4 font-display text-lg font-semibold text-ink">{t.adminGate.title}</h2>
+              <p className="mt-2.5 text-[13px] leading-relaxed text-ink3">{t.adminGate.message}</p>
             </div>
-            <p className="mt-3 text-sm leading-relaxed text-slate-300">
-              {t.adminGate.message}
-            </p>
-            <div className="mt-5 flex flex-col gap-2">
+            <div className="relative mt-6 flex flex-col gap-2">
               <button
                 onClick={handleRelaunchElevated}
-                className="flex h-10 items-center justify-center gap-2 rounded-xl bg-amber-500/90 px-4 text-sm font-semibold text-black transition-colors hover:bg-amber-400 cursor-pointer"
+                className="flex h-11 items-center justify-center gap-2 rounded-[12px] bg-gradient-to-b from-amber-300 to-amber-500 px-4 text-sm font-semibold text-black shadow-[0_8px_30px_-8px_rgba(251,191,36,0.6)] transition-all hover:brightness-110 active:scale-[0.98] cursor-pointer"
               >
                 <ShieldAlert className="h-4 w-4" />
                 {t.adminGate.relaunch}
               </button>
               <button
                 onClick={() => setShowAdminGate(false)}
-                className="flex h-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.03] px-4 text-sm font-medium text-slate-300 transition-colors hover:bg-white/[0.07] cursor-pointer"
+                className="flex h-10 items-center justify-center rounded-[12px] px-4 text-[13px] font-medium text-ink4 transition-colors hover:text-ink hover:bg-white/[0.05] cursor-pointer"
               >
                 {t.adminGate.continueAnyway}
               </button>
             </div>
-          </div>
-        </div>
+          </motion.div>
+        </motion.div>
       )}
+      </AnimatePresence>
 
       {/* Update confirmation / progress dialog */}
+      <React.Suspense fallback={null}>
       {updateDialogOpen && updateInfo && (
         <UpdateDialog
           info={updateInfo}
@@ -1396,10 +1632,12 @@ engineDebug={engineDebug}
           onCancelDownload={handleCancelUpdateDownload}
         />
       )}
+      </React.Suspense>
 
       {/* Command palette (Ctrl/Cmd+K) + its auto-tune modal */}
+      {isPaletteOpen && <React.Suspense fallback={null}>
       <CommandPalette
-        open={isPaletteOpen}
+        open
         onClose={handleClosePalette}
         isRunning={status.state === "running"}
         isTransitioning={
@@ -1419,18 +1657,11 @@ engineDebug={engineDebug}
         onNavigateTab={setActiveTab}
         onStartStrategy={handleStartStrategy}
       />
+      </React.Suspense>}
       {paletteAutoTune.autoTuneModal}
     </div>
-  );
-};
-
-export const App: React.FC = () => {
-  return (
-    <MotionConfig reducedMotion="user">
-      <I18nProvider>
-        <AppContent />
-      </I18nProvider>
-    </MotionConfig>
+    </UptimeContext.Provider>
+    </ThemeContext.Provider>
   );
 };
 

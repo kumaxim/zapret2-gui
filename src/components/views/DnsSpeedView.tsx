@@ -19,10 +19,15 @@ import {
   Clock,
   Gauge,
   Server,
+  ChevronRight,
+  X,
+  ImageOff,
 } from "lucide-react";
-import { DnsStatus, SpeedtestResult, SmartHostsStatus, YoutubeCheckResult } from "../../types";
+import { AssetCheckResult, DnsStatus, SpeedtestResult, SmartHostsStatus, YoutubeCheckResult } from "../../types";
 import { useI18n } from "../../i18n";
+import { formatErrorMessage } from '../../utils/error';
 import { DnsSplitModal } from "../DnsSplitModal";
+import { ResolverCheck } from '../ResolverCheck';
 
 interface DnsSpeedViewProps {
   /** Redesign stage 4: "simple" renders compact cards for the unified
@@ -49,6 +54,9 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
   const [customPrimary, setCustomPrimary] = useState("");
   const [customSecondary, setCustomSecondary] = useState("");
   const [isAddingCustom, setIsAddingCustom] = useState(false);
+  const [removing, setRemoving] = useState(false);
+  const resolverDialog = React.useRef<HTMLDialogElement>(null);
+  const dnsBusy = isLoadingDns || applyingDnsId !== null || isAddingCustom || removing;
   const [isDnsSplitOpen, setIsDnsSplitOpen] = useState(false);
 
   // Speedtest State
@@ -61,19 +69,32 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
   const [hostsBusy, setHostsBusy] = useState<boolean>(false);
   const [hostsBusyOp, setHostsBusyOp] = useState<"toggle" | "refresh" | "sources" | null>(null);
   const [hostsError, setHostsError] = useState<string | null>(null);
-  const hostsTimers = React.useRef<number[]>([]);
+  const messageTimer = React.useRef<number | undefined>(undefined);
+
+  const hostsErrorText = (raw: string, applied = false): string => {
+    if (raw === 'HOSTS_REFRESH_SUPERSEDED') return t.smartHosts.refreshSuperseded;
+    if (/^Выберите хотя бы один источник|^Нет включённых источников/.test(raw)) return t.smartHosts.chooseSource;
+    if (!applied && !/^(Не удалось обновить ни один источник|Источники не дали ни одной записи|Не удалось скачать)/.test(raw)) return raw;
+    const details = (hostsStatus?.sources ?? []).flatMap(({ name }) => {
+      const start = raw.indexOf(`${name}:`);
+      if (start < 0) return [];
+      const http = raw.slice(start).split(';', 1)[0].match(/HTTP \d{3}/)?.[0];
+      return [http ? `${name} (${http})` : name];
+    });
+    const summary = applied ? t.smartHosts.partialRefresh : t.smartHosts.sourceDownloadFailed;
+    return details.length ? `${details.join(', ')}. ${summary}` : summary;
+  };
 
   useEffect(() => {
     return () => {
-      hostsTimers.current.forEach((id) => window.clearTimeout(id));
-      hostsTimers.current = [];
+      window.clearTimeout(messageTimer.current);
     };
   }, []);
 
   const flashHostsMessage = (msg: string) => {
     setDnsMessage(msg);
-    const id = window.setTimeout(() => setDnsMessage(null), 4000);
-    hostsTimers.current.push(id);
+    window.clearTimeout(messageTimer.current);
+    messageTimer.current = window.setTimeout(() => setDnsMessage(null), 4000);
   };
 
   useEffect(() => {
@@ -87,7 +108,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       setHostsStatus(res);
     } catch (err: any) {
       console.error("Failed to load smart hosts status:", err);
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
     }
   };
 
@@ -101,9 +122,9 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
         hostsStatus?.enabled ? "disable_smart_hosts" : "enable_smart_hosts"
       );
       setHostsStatus(res);
-      flashHostsMessage(hostsStatus?.enabled ? t.smartHosts.successDisabled : t.smartHosts.successEnabled);
+      if (!res.last_error) flashHostsMessage(res.enabled ? t.smartHosts.successEnabled : t.smartHosts.successDisabled);
     } catch (err: any) {
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
     } finally {
       setHostsBusy(false);
       setHostsBusyOp(null);
@@ -118,9 +139,9 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
     try {
       const res = await invoke<SmartHostsStatus>("refresh_smart_hosts");
       setHostsStatus(res);
-      flashHostsMessage(t.smartHosts.successRefreshed);
+      if (!res.last_error) flashHostsMessage(t.smartHosts.successRefreshed);
     } catch (err: any) {
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
     } finally {
       setHostsBusy(false);
       setHostsBusyOp(null);
@@ -135,6 +156,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
     setHostsBusy(true);
     setHostsBusyOp("sources");
     setHostsError(null);
+    setDnsMessage(null);
     try {
       const res = await invoke<SmartHostsStatus>("set_smart_hosts_sources", { sources: next });
       setHostsStatus(res);
@@ -142,7 +164,9 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
         flashHostsMessage(t.smartHosts.sourcesSavedHint);
       }
     } catch (err: any) {
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
+      // The preference can be saved even when refreshing the file failed.
+      await loadSmartHosts();
     } finally {
       setHostsBusy(false);
       setHostsBusyOp(null);
@@ -153,6 +177,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
     setHostsBusy(true);
     setHostsBusyOp("sources");
     setHostsError(null);
+    setDnsMessage(null);
     try {
       const res = await invoke<SmartHostsStatus>("set_smart_hosts_adblock", {
         include: !(hostsStatus?.include_adblock ?? false),
@@ -162,7 +187,8 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
         flashHostsMessage(t.smartHosts.sourcesSavedHint);
       }
     } catch (err: any) {
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
+      await loadSmartHosts();
     } finally {
       setHostsBusy(false);
       setHostsBusyOp(null);
@@ -189,6 +215,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
   const handleToggleYtLane = async () => {
     setHostsBusy(true);
     setHostsError(null);
+    setDnsMessage(null);
     try {
       const res = await invoke<SmartHostsStatus>("set_youtube_throttle_enabled", {
         enabled: !(hostsStatus?.youtube_throttle_enabled ?? false),
@@ -198,7 +225,8 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
         flashHostsMessage(t.smartHosts.sourcesSavedHint);
       }
     } catch (err: any) {
-      setHostsError(typeof err === "string" ? err : JSON.stringify(err));
+      setHostsError(formatErrorMessage(err));
+      await loadSmartHosts();
     } finally {
       setHostsBusy(false);
     }
@@ -213,9 +241,49 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       // The apply inside the check may have moved the lane counters.
       await loadSmartHosts();
     } catch (err: any) {
-      setYtError(typeof err === "string" ? err : JSON.stringify(err));
+      setYtError(formatErrorMessage(err));
     } finally {
       setYtBusy(false);
+    }
+  };
+
+  // YouTube asset-host repair ("fixing previews") state
+  const [assetBusy, setAssetBusy] = useState<boolean>(false);
+  const [assetResult, setAssetResult] = useState<AssetCheckResult | null>(null);
+  const [assetError, setAssetError] = useState<string | null>(null);
+
+  const handleToggleAssetLane = async () => {
+    setHostsBusy(true);
+    setHostsError(null);
+    setDnsMessage(null);
+    try {
+      const res = await invoke<SmartHostsStatus>("set_youtube_asset_healing_enabled", {
+        enabled: !(hostsStatus?.youtube_asset_healing_enabled ?? false),
+      });
+      setHostsStatus(res);
+      if (!res.enabled) {
+        flashHostsMessage(t.smartHosts.sourcesSavedHint);
+      }
+    } catch (err: any) {
+      setHostsError(formatErrorMessage(err));
+      await loadSmartHosts();
+    } finally {
+      setHostsBusy(false);
+    }
+  };
+
+  const handleRunAssetCheck = async () => {
+    setAssetBusy(true);
+    setAssetError(null);
+    try {
+      const res = await invoke<AssetCheckResult>("run_youtube_asset_check");
+      setAssetResult(res);
+      // The apply inside the check may have moved the repair counters.
+      await loadSmartHosts();
+    } catch (err: any) {
+      setAssetError(formatErrorMessage(err));
+    } finally {
+      setAssetBusy(false);
     }
   };
 
@@ -235,7 +303,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       }
     } catch (err: any) {
       console.error("Failed to load DNS status:", err);
-      setDnsError(typeof err === "string" ? err : JSON.stringify(err));
+      setDnsError(formatErrorMessage(err));
     } finally {
       setIsLoadingDns(false);
     }
@@ -255,12 +323,11 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       if (updated.dns_scope) {
         setDnsScope(updated.dns_scope);
       }
-      setDnsMessage(t.dns.successApplied);
-      setTimeout(() => setDnsMessage(null), 4000);
+      flashHostsMessage(t.dns.successApplied);
       return true;
     } catch (err: any) {
       console.error("Failed to set system DNS:", err);
-      setDnsError(typeof err === "string" ? err : JSON.stringify(err));
+      setDnsError(formatErrorMessage(err));
       return false;
     } finally {
       setApplyingDnsId(null);
@@ -271,7 +338,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
     const prevScope = dnsScope;
     setDnsScope(newScope);
     const currentId = dnsStatus?.active_provider_id || dnsStatus?.current_provider;
-    if (currentId && currentId !== "system" && currentId !== "dhcp") {
+    if (currentId && currentId !== "system" && currentId !== "dhcp" && currentId !== 'external') {
       // Roll back the optimistic scope switch if the apply fails.
       const ok = await handleApplyDns(currentId, newScope);
       if (!ok) {
@@ -294,17 +361,17 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       setCustomName("");
       setCustomPrimary("");
       setCustomSecondary("");
-      setDnsMessage(t.dns.successApplied);
-      setTimeout(() => setDnsMessage(null), 4000);
+      flashHostsMessage(t.dns.serversSubtitle);
     } catch (err: any) {
       console.error("Failed to add custom DNS:", err);
-      setDnsError(typeof err === "string" ? err : JSON.stringify(err));
+      setDnsError(formatErrorMessage(err));
     } finally {
       setIsAddingCustom(false);
     }
   };
 
   const handleRemoveCustomDns = async (providerId: string) => {
+    setRemoving(true);
     // providerId is "custom:<id>"; strip the prefix for the backend.
     const id = providerId.startsWith("custom:") ? providerId.slice(7) : providerId;
     setDnsError(null);
@@ -314,7 +381,9 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       setDnsStatus(updated);
     } catch (err: any) {
       console.error("Failed to remove custom DNS:", err);
-      setDnsError(typeof err === "string" ? err : JSON.stringify(err));
+      setDnsError(formatErrorMessage(err));
+    } finally {
+      setRemoving(false);
     }
   };
 
@@ -328,7 +397,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
       setSpeedResult(res);
     } catch (err: any) {
       console.error("YouTube speedtest failed:", err);
-      setSpeedError(typeof err === "string" ? err : JSON.stringify(err));
+      setSpeedError(formatErrorMessage(err));
     } finally {
       setIsSpeedRunning(false);
     }
@@ -415,7 +484,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
             <button
               type="button"
               onClick={loadDns}
-              disabled={isLoadingDns}
+              disabled={dnsBusy}
               className="p-1.5 rounded-control border border-line bg-raise text-ink4 hover:text-ink hover:bg-hovert transition-all cursor-pointer disabled:opacity-50 shrink-0"
               title={t.dns.refreshCurrentTitle}
             >
@@ -468,7 +537,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
               // backend catalog); user customs get none.
               const hint =
                 p.id === "system"
-                  ? t.dns.hintSystem
+                  ? dnsScope === 'split' ? null : t.dns.hintSystem
                   : p.id === "cloudflare"
                   ? t.dns.hintCloudflare
                   : p.id === "comss"
@@ -491,8 +560,8 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
                       already shows the same "active" state (check +
                       label), so a badge here only repeated it. */}
                   <div className="flex items-center gap-2 min-w-0">
-                    <span className="text-xs font-semibold text-ink truncate" title={p.name}>
-                      {displayName}
+                    <span className="text-xs font-semibold text-ink truncate" title={p.id === 'system' && dnsScope === 'split' ? t.dns.currentDnsLabel : p.name}>
+                      {p.id === 'system' && dnsScope === 'split' ? t.dns.currentDnsLabel : displayName}
                       {hint && (
                         <span className="font-normal text-ink4"> · {hint}</span>
                       )}
@@ -501,7 +570,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => handleApplyDns(p.id)}
-                    disabled={isCurrent || isApplying}
+                    disabled={isCurrent || dnsBusy}
                     className={`flex items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 ${
                       isCurrent
                         ? splitActive
@@ -581,17 +650,17 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
             </div>
           )}
 
-          {hostsStatus?.enabled && hostsStatus.last_error && (
-            <div className="flex items-center gap-2 text-[11px] text-amber-300/90">
+          {!hostsError && hostsStatus?.enabled && hostsStatus.last_error && (
+            <div role="status" className="flex items-center gap-2 text-[11px] text-amber-300/90">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span className="truncate">{hostsStatus.last_error}</span>
+              <span>{hostsErrorText(hostsStatus.last_error, true)}</span>
             </div>
           )}
 
           {hostsError && (
             <div className="flex items-start gap-2.5 rounded-panel border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
-              <span>{hostsError}</span>
+              <span role="alert" className="min-w-0 break-words">{hostsErrorText(hostsError)}</span>
             </div>
           )}
 
@@ -720,7 +789,86 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
               )}
               {ytResult.apply_error && (
                 <p className="text-rose-300">
-                  {t.youtubeThrottle.applyErrorLabel} {ytResult.apply_error}
+                  {t.youtubeThrottle.applyErrorLabel} {hostsErrorText(ytResult.apply_error)}
+                </p>
+              )}
+            </div>
+          )}
+        </div>
+
+        {/* YouTube asset-host repair, compact */}
+        <div className="t-card p-4 space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <div className="flex items-center gap-3 min-w-0">
+              <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-sky-500/20 to-sky-600/5 border border-sky-500/25 text-sky-400 shadow-sm shadow-sky-500/5">
+                <ImageOff className="h-4 w-4 shrink-0" />
+              </div>
+              <h3 className="text-xs font-semibold text-ink truncate">{t.youtubeAssets.title}</h3>
+            </div>
+            {(hostsStatus?.youtube_asset_fixed_count ?? 0) > 0 && (
+              <span className="rounded-chip px-1.5 py-0.5 text-[9px] font-semibold uppercase border shrink-0 bg-sky-500/15 text-sky-300 border-sky-500/30">
+                {t.youtubeAssets.summaryHealed} {hostsStatus?.youtube_asset_fixed_count}
+              </span>
+            )}
+          </div>
+
+          {!hostsStatus?.enabled && (
+            <p className="text-[11px] text-amber-300/90 leading-relaxed">{t.youtubeAssets.needSmartHosts}</p>
+          )}
+
+          <label className="flex items-start gap-2.5 rounded-control border border-line bg-card p-2.5 cursor-pointer hover:border-linestrong transition-colors">
+            <input
+              type="checkbox"
+              checked={hostsStatus?.youtube_asset_healing_enabled ?? false}
+              disabled={hostsBusy || assetBusy}
+              onChange={handleToggleAssetLane}
+              className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-500 cursor-pointer"
+            />
+            <span>
+              <span className="block text-xs font-semibold text-ink">{t.youtubeAssets.laneLabel}</span>
+              <span className="block text-[10px] text-ink4 leading-tight mt-0.5">{t.youtubeAssets.laneDesc}</span>
+            </span>
+          </label>
+
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleRunAssetCheck}
+              disabled={assetBusy || hostsBusy}
+              className="flex items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-semibold bg-hovert hover:bg-accent-fill hover:text-accent-contrast text-ink3 border border-line transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+            >
+              {assetBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+              <span>{t.youtubeAssets.checkBtn}</span>
+            </button>
+            {assetBusy && <span className="text-[11px] text-ink4">{t.youtubeAssets.checking}</span>}
+          </div>
+
+          {assetError && (
+            <div className="flex items-start gap-2.5 rounded-panel border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+              <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+              <span>{assetError}</span>
+            </div>
+          )}
+
+          {assetResult && !assetBusy && (
+            <div className="space-y-1.5 text-[11px] text-ink3 leading-relaxed">
+              <p>
+                {t.youtubeAssets.summaryAlive} {assetResult.alive}, {t.youtubeAssets.summaryHealed}{" "}
+                {assetResult.healed}, {t.youtubeAssets.summaryDead} {assetResult.dead}.
+              </p>
+              {assetResult.dead === 0 && assetResult.healed === 0 && <p>{t.youtubeAssets.allGoodText}</p>}
+              {assetResult.healed > 0 && (
+                <p>
+                  {t.youtubeAssets.healedText}
+                  {assetResult.applied
+                    ? ` ${t.youtubeAssets.appliedNote}`
+                    : ` ${t.youtubeAssets.laneOffNote}`}
+                </p>
+              )}
+              {assetResult.dead > 0 && <p>{t.youtubeAssets.deadText}</p>}
+              {assetResult.apply_error && (
+                <p className="text-rose-300">
+                  {t.youtubeAssets.applyErrorLabel} {hostsErrorText(assetResult.apply_error)}
                 </p>
               )}
             </div>
@@ -792,13 +940,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
     );
   }
 
-  // items-start on the grid: the cards have very different heights, and
-  // the grid default (stretch) turned the short ones into giant empty
-  // voids. Each card takes its natural height. The smart-hosts and
-  // YouTube-throttle panels are top-level grid items (not nested inside
-  // the DNS card), and the DNS servers list is its own full-width item:
-  // nesting the list inside the DNS card stretched row 1 to the height
-  // of the whole list and left the right column empty below Smart hosts.
+  const current = dnsStatus?.available_providers.find(p => p.id === dnsStatus.active_provider_id);
   return (
     <div className="grid grid-cols-1 lg:grid-cols-2 gap-4 pb-4 items-start">
       {/* DNS Manager Section */}
@@ -816,7 +958,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           <button
             type="button"
             onClick={loadDns}
-            disabled={isLoadingDns}
+            disabled={dnsBusy}
             className="p-1.5 rounded-control border border-line bg-raise text-ink4 hover:text-ink hover:bg-hovert transition-all cursor-pointer disabled:opacity-50 shrink-0"
             title={t.dns.refreshCurrentTitle}
           >
@@ -865,6 +1007,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
             <button
               type="button"
               onClick={() => handleScopeChange("full")}
+              disabled={dnsBusy || dnsScope === 'full'}
               className={`flex flex-col text-left p-2.5 rounded-control border transition-all cursor-pointer ${
                 dnsScope === "full"
                   ? "border-accent-line bg-accent-wash text-ink ring-1 ring-accent-line shadow-sm"
@@ -877,6 +1020,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
             <button
               type="button"
               onClick={() => handleScopeChange("split")}
+              disabled={dnsBusy || dnsScope === 'split'}
               className={`flex flex-col text-left p-2.5 rounded-control border transition-all cursor-pointer ${
                 dnsScope === "split"
                   ? "border-accent-line bg-accent-wash text-ink ring-1 ring-accent-line shadow-sm"
@@ -892,16 +1036,17 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
         </div>
 
         {/* Educational Scope & Synergy Card */}
-        <div className="rounded-panel border border-accent-line bg-accent/[0.05] p-3.5 space-y-2 text-xs">
-          <div className="flex items-center gap-2 text-accent-soft font-medium">
+        <details className="group rounded-panel border border-accent-line bg-accent/[0.05] p-3.5 space-y-2 text-xs">
+          <summary className="flex cursor-pointer items-center gap-2 text-accent-soft font-medium">
             <ShieldCheck className="h-4 w-4 text-accent shrink-0" />
             <span>{t.dns.scopeBannerTitle}</span>
-          </div>
+            <ChevronRight size={14} className="ml-auto shrink-0 group-open:rotate-90"/>
+          </summary>
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-[11px] text-ink3">
             <div className="rounded-control bg-cardin border border-line p-2 space-y-1">
-              <span className="font-semibold text-ink2 block">{t.dns.scopeBannerScope}</span>
-              <p className="text-ink4 leading-relaxed">{t.dns.scopeBannerScopeDesc}</p>
+              <span className="font-semibold text-ink2 block">{dnsScope === 'split' ? t.dns.scopeSplitTitle : t.dns.scopeBannerScope}</span>
+              <p className="text-ink4 leading-relaxed">{dnsScope === 'split' ? t.dns.scopeSplitDesc : t.dns.scopeBannerScopeDesc}</p>
             </div>
             <div className="rounded-control bg-cardin border border-line p-2 space-y-1">
               <span className="font-semibold text-ink2 block">{t.dns.scopeBannerSynergy}</span>
@@ -912,9 +1057,18 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           <p className="text-[10px] text-accent-soft italic pt-0.5">
             💡 {t.dns.scopeBannerHint}
           </p>
-        </div>
+        </details>
 
-        {/* Current DNS Status Card */}
+        <button type="button" aria-haspopup="dialog" onClick={() => resolverDialog.current?.showModal()}
+          className="flex w-full items-center gap-3 text-left rounded-panel border border-accent-line bg-accent-wash p-3 hover:bg-hovert transition-colors">
+          <Server className="text-accent shrink-0" size={18}/>
+          <span className="flex-1 min-w-0"><strong className="block text-xs text-ink">{t.dns.serversTitle}</strong>
+            <span className="block truncate text-[11px] text-ink3 mt-1">{dnsScope === 'split' && !dnsStatus?.split_dns_active
+              ? t.dns.currentDnsLabel : current?.name ?? dnsStatus?.current_dns.join(' · ') ?? t.expert.noData}</span>
+          </span>
+          <span className="font-mono text-xs text-accent">{dnsStatus?.available_providers.length ?? 0}</span>
+          <ChevronRight className="text-accent shrink-0" size={16}/>
+        </button>
         {dnsStatus && (
           <div className="rounded-panel border border-line bg-cardin p-3 space-y-1.5">
             <div className="flex items-center justify-between text-xs">
@@ -928,15 +1082,12 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
               <span className={`font-mono text-[11px] font-semibold ${
                 dnsStatus.split_dns_active ? "text-emerald-400" : "text-accent"
               }`}>
-                {dnsStatus.split_dns_active
-                  ? `Split NRPT: ${dnsStatus.split_dns_servers?.join(", ") || dnsStatus.current_dns.join(", ")}`
-                  : dnsStatus.current_dns && dnsStatus.current_dns.length > 0
-                  ? dnsStatus.current_dns.join(", ")
-                  : dnsStatus.active_servers && dnsStatus.active_servers.length > 0
-                  ? dnsStatus.active_servers.join(", ")
-                  : t.dns.dhcpAuto}
+                {dnsStatus.active_servers?.join(' · ') || (!dnsStatus.split_dns_active && dnsStatus.current_dns.join(' · ')) || t.expert.noData}
               </span>
             </div>
+            {dnsStatus.split_dns_active && <div className="flex justify-between gap-3 text-xs text-ink4">Split DNS (NRPT)
+              <span className="font-mono text-emerald-400">{dnsStatus.split_dns_servers?.join(' · ') || t.expert.noData}</span>
+            </div>}
           </div>
         )}
 
@@ -969,7 +1120,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           {hostsError && (
             <div className="flex items-start gap-2.5 rounded-panel border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
               <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
-              <span>{hostsError}</span>
+              <span role="alert" className="min-w-0 break-words">{hostsErrorText(hostsError)}</span>
             </div>
           )}
 
@@ -1025,10 +1176,10 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           )}
 
           {/* Source problems from the last refresh that still applied */}
-          {hostsStatus?.enabled && hostsStatus.last_error && (
-            <div className="flex items-center gap-2 text-[11px] text-amber-300/90">
+          {!hostsError && hostsStatus?.enabled && hostsStatus.last_error && (
+            <div role="status" className="flex items-center gap-2 text-[11px] text-amber-300/90">
               <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-              <span>{hostsStatus.last_error}</span>
+              <span>{hostsErrorText(hostsStatus.last_error, true)}</span>
             </div>
           )}
 
@@ -1068,25 +1219,35 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           </div>
         </div>
 
-      {/* DNS servers, full width: the providers list + custom form used
-          to live inside the DNS Manager card, which stretched row 1 to
-          the height of the whole list and left the right column empty
-          below Smart hosts. */}
-      <div className="t-card p-5 space-y-4 stagger-item lg:col-span-2" style={{ "--stagger-i": 4 } as React.CSSProperties}>
+      <dialog ref={resolverDialog} aria-labelledby="resolver-title"
+        className="m-auto w-[min(830px,94vw)] max-h-[90vh] rounded-2xl border border-line bg-card text-ink shadow-2xl backdrop:bg-black/60"
+        onClick={e => { if (e.target === e.currentTarget) e.currentTarget.close(); }}>
+        <div className="p-5 space-y-4">
         <div className="flex items-center gap-3 border-b border-line pb-3">
           <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-accent-fill/20 to-accent-fill/5 border border-accent-line text-accent shadow-sm shadow-accent-fill/5">
             <Server className="h-4 w-4 shrink-0" />
           </div>
           <div>
-            <h3 className="text-xs font-semibold text-ink">{t.dns.serversTitle}</h3>
-            <p className="text-[11px] text-ink4">{t.dns.serversSubtitle}</p>
+            <h3 id="resolver-title" className="text-sm font-semibold text-ink">{t.dns.serversTitle}</h3>
+            <p className="text-[11px] text-ink4">{dnsStatus?.adapter_name} · {dnsScope === 'split' ? t.dns.scopeSplitTitle : t.dns.scopeFullTitle}</p>
           </div>
+          <button type="button" aria-label={t.dns.refreshCurrentTitle} className="ml-auto p-2 text-ink3 hover:text-accent" disabled={dnsBusy} onClick={loadDns}><RefreshCw size={16} className={isLoadingDns ? 'animate-spin' : ''}/></button>
+          <button type="button" aria-label={t.dns.closeBtn} className="p-2 text-ink3 hover:text-ink" onClick={() => resolverDialog.current?.close()}><X size={18}/></button>
+        </div>
+        <div className="text-xs space-y-1.5" aria-live="polite">
+          <div className="flex justify-between gap-2 text-ink3">IPv4 · {t.dns.currentDnsLabel}<span className="text-accent font-mono">{dnsStatus?.active_servers?.join(' · ') || t.expert.noData}</span></div>
+          {dnsStatus?.split_dns_active && <div className="flex justify-between gap-2 text-ink3">Split DNS · NRPT<span className="text-accent font-mono">{dnsStatus.split_dns_servers?.join(' · ')}</span></div>}
+          {dnsError && <p role="alert" className="text-rose-400">{dnsError}</p>}
+          {dnsMessage && <p className="text-emerald-400">{dnsMessage}</p>}
         </div>
 
         {/* DNS Providers List */}
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
           {dnsStatus?.available_providers?.map((p) => {
-            const isCurrent = (dnsStatus.active_provider_id || dnsStatus.current_provider) === p.id;
+            const splitDefault = dnsScope === 'split' && p.id === 'system';
+            const isCurrent = splitDefault ? !dnsStatus.split_dns_active :
+              (dnsStatus.active_provider_id || dnsStatus.current_provider) === p.id &&
+              (dnsScope === 'split' ? dnsStatus.split_dns_active : dnsStatus.dns_scope !== 'split');
             const isApplying = applyingDnsId === p.id;
 
             return (
@@ -1098,23 +1259,15 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
                     : "border-line bg-cardin hover:border-line hover:bg-raise"
                 }`}
               >
-                <div className="space-y-0.5">
+                <div className="min-w-0 space-y-0.5 pr-2 break-words">
                   <div className="flex items-center gap-2">
-                    <span className="text-xs font-semibold text-ink">{p.name}</span>
-                    {/* No "active" badge here either: the button on the
-                        right already shows the same state (check +
-                        label) — same dedup as the simple rows above. */}
-                    {p.is_doh_capable && (
-                      <span className="rounded-chip bg-emerald-500/15 border border-emerald-500/30 px-1.5 py-0.5 text-[9px] font-medium text-emerald-400">
-                        {t.dns.dohBadge}
-                      </span>
-                    )}
+                    <span className="text-xs font-semibold text-ink">{splitDefault ? t.dns.currentDnsLabel : p.name}</span>
                   </div>
                   <p className="text-[11px] text-ink4 font-mono">
-                    {p.primary ? `${p.primary} / ${p.secondary}` : t.dns.dhcpProvider}
+                    {splitDefault ? dnsStatus.active_servers?.join(' · ') || t.expert.noData : p.id === 'system' ? t.dns.dhcpProvider : [p.primary, p.secondary].filter(ip => ip && ip !== '-').join(' · ')}
                   </p>
                   <p className="text-[10px] text-ink5 leading-tight">
-                    {p.description}
+                    {splitDefault ? t.dns.adapterLabel : p.description}
                   </p>
                 </div>
 
@@ -1123,6 +1276,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
                     <button
                       type="button"
                       onClick={() => handleRemoveCustomDns(p.id)}
+                      disabled={dnsBusy || isCurrent}
                       title={t.dns.customDeleteTitle}
                       className="flex items-center justify-center rounded-control p-1.5 text-ink5 hover:text-rose-400 hover:bg-rose-500/10 border border-transparent hover:border-rose-500/30 transition-all cursor-pointer"
                     >
@@ -1132,7 +1286,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
                   <button
                     type="button"
                     onClick={() => handleApplyDns(p.id)}
-                    disabled={isCurrent || isApplying}
+                    disabled={isCurrent || dnsBusy}
                     className={`flex items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-semibold transition-all cursor-pointer disabled:cursor-not-allowed shrink-0 ${
                       isCurrent
                         ? dnsStatus.split_dns_active
@@ -1202,7 +1356,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           <button
             type="button"
             onClick={handleAddCustomDns}
-            disabled={isAddingCustom || !customName.trim() || !customPrimary.trim()}
+            disabled={dnsBusy || !customName.trim() || !customPrimary.trim()}
             className="flex items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-semibold bg-hovert hover:bg-accent-fill hover:text-accent-contrast text-ink3 border border-line transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
           >
             {isAddingCustom ? (
@@ -1213,10 +1367,19 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
             <span>{t.dns.customAddBtn}</span>
           </button>
         </div>
-      </div>
+        </div>
+      </dialog>
+
+      <ResolverCheck onAdd={address => {
+        setCustomName(address);
+        setCustomPrimary(address);
+        setCustomSecondary('');
+        resolverDialog.current?.showModal();
+        resolverDialog.current?.querySelector('input')?.focus();
+      }} />
 
       {/* YouTube throttle */}
-      <div className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 3 } as React.CSSProperties}>
+      <div id="expert-youtube" tabIndex={-1} className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 3 } as React.CSSProperties}>
           <div className="flex items-center justify-between gap-2 border-b border-line pb-3">
             <div className="flex items-center gap-3 min-w-0">
               <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-red-500/20 to-red-600/5 border border-red-500/25 text-red-400 shadow-sm shadow-red-500/5">
@@ -1346,7 +1509,7 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
               )}
               {ytResult.apply_error && (
                 <p className="text-rose-300">
-                  {t.youtubeThrottle.applyErrorLabel} {ytResult.apply_error}
+                  {t.youtubeThrottle.applyErrorLabel} {hostsErrorText(ytResult.apply_error)}
                 </p>
               )}
             </div>
@@ -1355,8 +1518,92 @@ export const DnsSpeedView: React.FC<DnsSpeedViewProps> = React.memo(
           <p className="text-[10px] text-ink5 leading-relaxed">{t.youtubeThrottle.dohNote}</p>
         </div>
 
+      {/* YouTube asset-host repair: fixing previews */}
+      <div className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 4 } as React.CSSProperties}>
+        <div className="flex items-center justify-between gap-2 border-b border-line pb-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-sky-500/20 to-sky-600/5 border border-sky-500/25 text-sky-400 shadow-sm shadow-sky-500/5">
+              <ImageOff className="h-4 w-4 shrink-0" />
+            </div>
+            <div className="min-w-0">
+              <h3 className="text-xs font-semibold text-ink">{t.youtubeAssets.title}</h3>
+              <p className="text-[11px] text-ink4">{t.youtubeAssets.description}</p>
+            </div>
+          </div>
+          {(hostsStatus?.youtube_asset_fixed_count ?? 0) > 0 && (
+            <span className="rounded-chip px-1.5 py-0.5 text-[9px] font-semibold uppercase border shrink-0 bg-sky-500/15 text-sky-300 border-sky-500/30">
+              {t.youtubeAssets.summaryHealed} {hostsStatus?.youtube_asset_fixed_count}
+            </span>
+          )}
+        </div>
+
+        {!hostsStatus?.enabled && (
+          <p className="text-[11px] text-amber-300/90 leading-relaxed">{t.youtubeAssets.needSmartHosts}</p>
+        )}
+
+        <label className="flex items-start gap-2.5 rounded-control border border-line bg-card p-2.5 cursor-pointer hover:border-linestrong transition-colors">
+          <input
+            type="checkbox"
+            checked={hostsStatus?.youtube_asset_healing_enabled ?? false}
+            disabled={hostsBusy || assetBusy}
+            onChange={handleToggleAssetLane}
+            className="mt-0.5 h-3.5 w-3.5 shrink-0 accent-sky-500 cursor-pointer"
+          />
+          <span>
+            <span className="block text-xs font-semibold text-ink">{t.youtubeAssets.laneLabel}</span>
+            <span className="block text-[10px] text-ink4 leading-tight mt-0.5">{t.youtubeAssets.laneDesc}</span>
+          </span>
+        </label>
+
+        <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={handleRunAssetCheck}
+            disabled={assetBusy || hostsBusy}
+            className="flex items-center gap-1.5 rounded-control px-3 py-1.5 text-xs font-semibold bg-hovert hover:bg-accent-fill hover:text-accent-contrast text-ink3 border border-line transition-all cursor-pointer disabled:cursor-not-allowed disabled:opacity-50"
+          >
+            {assetBusy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Play className="h-3.5 w-3.5" />}
+            <span>{t.youtubeAssets.checkBtn}</span>
+          </button>
+          {assetBusy && <span className="text-[11px] text-ink4">{t.youtubeAssets.checking}</span>}
+        </div>
+
+        {assetError && (
+          <div className="flex items-start gap-2.5 rounded-panel border border-rose-500/30 bg-rose-500/10 p-3 text-xs text-rose-300">
+            <AlertCircle className="h-4 w-4 shrink-0 text-rose-400 mt-0.5" />
+            <span>{assetError}</span>
+          </div>
+        )}
+
+        {assetResult && !assetBusy && (
+          <div className="space-y-1.5 text-[11px] text-ink3 leading-relaxed">
+            <p>
+              {t.youtubeAssets.summaryAlive} {assetResult.alive}, {t.youtubeAssets.summaryHealed}{" "}
+              {assetResult.healed}, {t.youtubeAssets.summaryDead} {assetResult.dead}.
+            </p>
+            {assetResult.dead === 0 && assetResult.healed === 0 && <p>{t.youtubeAssets.allGoodText}</p>}
+            {assetResult.healed > 0 && (
+              <p>
+                {t.youtubeAssets.healedText}
+                {assetResult.applied
+                  ? ` ${t.youtubeAssets.appliedNote}`
+                  : ` ${t.youtubeAssets.laneOffNote}`}
+              </p>
+            )}
+            {assetResult.dead > 0 && <p>{t.youtubeAssets.deadText}</p>}
+            {assetResult.apply_error && (
+              <p className="text-rose-300">
+                {t.youtubeAssets.applyErrorLabel} {hostsErrorText(assetResult.apply_error)}
+              </p>
+            )}
+          </div>
+        )}
+
+        <p className="text-[10px] text-ink5 leading-relaxed">{t.youtubeAssets.dohNote}</p>
+      </div>
+
       {/* YouTube 4K Stream Speedtest Section */}
-      <div className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 1 } as React.CSSProperties}>
+      <div id="expert-speed" tabIndex={-1} className="t-card p-5 space-y-4 stagger-item" style={{ "--stagger-i": 1 } as React.CSSProperties}>
         <div className="flex items-center justify-between border-b border-line pb-3">
           <div className="flex items-center gap-3">
             <div className="flex h-9 w-9 min-w-[36px] max-w-[36px] aspect-square shrink-0 items-center justify-center rounded-panel bg-gradient-to-br from-red-500/20 to-red-600/5 border border-red-500/25 text-red-400 shadow-sm shadow-red-500/5">
